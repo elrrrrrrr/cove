@@ -5,12 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   export-policy:
     name: Export policy tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Run export policy tests
         run: python3 scripts/test_export.py -v
 
@@ -19,7 +22,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install xcodegen
         run: brew install xcodegen xcbeautify
@@ -32,16 +35,19 @@ jobs:
           fi
           echo "Using $XCODE_APP"
           sudo xcode-select -s "$XCODE_APP"
+          set -o pipefail
           xcodebuild -version
 
       - name: List available simulators
         run: xcrun simctl list devices available | grep -i "iphone 1[67]" | head -5
 
       - name: Generate Xcode project
-        run: xcodegen generate --project Cove
+        working-directory: Cove
+        run: xcodegen generate
 
       - name: Build
         run: |
+          set -o pipefail
           xcodebuild build \
             -project Cove/Cove.xcodeproj \
             -scheme Cove \
@@ -52,6 +58,7 @@ jobs:
 
       - name: Test (unit tests)
         run: |
+          set -o pipefail
           xcodebuild test \
             -project Cove/Cove.xcodeproj \
             -scheme Cove \
