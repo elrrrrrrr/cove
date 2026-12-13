@@ -27,6 +27,7 @@ struct MediaPlayerView: View {
     @State private var activePageURL: URL?
     @State private var nasIndex = 0
     @State private var tempFile: URL?
+    @State private var hasStarted = false
     @State private var loadTask: Task<Void, Never>?
     @State private var audioTime: Double = 0
     @State private var audioDuration: Double = 0
@@ -40,8 +41,12 @@ struct MediaPlayerView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
-        .task { await start() }
-        .onDisappear { cleanup() }
+        .background(PlayerLifetime(player: player, onDismantle: cleanup))
+        .task {
+            guard !hasStarted else { return }
+            hasStarted = true
+            await start()
+        }
         .sheet(isPresented: $showInspect) {
             if let req = session.originalRequest ?? activePageURL.map({ URLRequest(url: $0) }) {
                 ParsingWebViewSheet(webView: session.webView, request: req)
@@ -53,66 +58,35 @@ struct MediaPlayerView: View {
     private var contentBody: some View {
         switch source {
         case .web(let item, _):
-            if webResult != nil, player != nil {
-                ZStack(alignment: .topLeading) {
+            videoPlayerScaffold {
+                if webResult != nil, player != nil {
                     AVPlayerSurface(player: $player) { advanceEpisode() }
-                        .ignoresSafeArea()
-                    floatingCloseButton
-                }
-            } else if webFailed, let url = activePageURL ?? Optional(item.pageURL) {
-                ZStack(alignment: .topLeading) {
+                        .accessibilityIdentifier("player.surface")
+                } else if webFailed {
+                    let url = activePageURL ?? item.pageURL
                     WebBrowserView(url: url)
-                        .overlay(alignment: .topTrailing) {
+                        .overlay(alignment: .topLeading) {
                             Button("重试解析", systemImage: "arrow.clockwise") {
                                 webFailed = false
-                                Task { await loadWebVideo(url: url, title: item.title, thumbnail: item.thumbnail, defID: defID) }
+                                loadTask?.cancel()
+                                loadTask = Task {
+                                    await loadWebVideo(url: url, title: item.title, thumbnail: item.thumbnail, defID: defID)
+                                }
                             }
                             .buttonStyle(.borderedProminent)
                             .padding()
                         }
-                    floatingCloseButton
+                } else {
+                    ambientLoadingView(item: item)
                 }
-            } else {
-                ambientLoadingView(item: item)
             }
-
-        case .localVideo:
-            if player != nil {
-                ZStack(alignment: .topLeading) {
-                    AVPlayerSurface(player: $player, onEnded: nil)
-                        .ignoresSafeArea()
-                    floatingCloseButton
-                }
-            } else {
-                ProgressView().tint(.white)
-            }
-
-        case .nasVideo(let entries, _, _):
-            ZStack {
+        case .localVideo, .nasVideo:
+            videoPlayerScaffold {
                 if player != nil {
-                    AVPlayerSurface(player: $player, onEnded: nil).ignoresSafeArea()
+                    AVPlayerSurface(player: $player, onEnded: nil)
+                        .accessibilityIdentifier("player.surface")
                 } else {
                     ProgressView("加载视频…").tint(.white)
-                }
-                VStack {
-                    HStack {
-                        floatingCloseButton
-                        Spacer()
-                        if entries.count > 1 {
-                            HStack(spacing: 12) {
-                                Button { switchNASVideo(offset: -1) } label: { Image(systemName: "chevron.left") }
-                                    .disabled(nasIndex <= 0)
-                                Text("\(nasIndex + 1)/\(entries.count)").font(.caption.monospacedDigit())
-                                Button { switchNASVideo(offset: 1) } label: { Image(systemName: "chevron.right") }
-                                    .disabled(nasIndex >= entries.count - 1)
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12).padding(.vertical, 8)
-                            .glassEffect(.regular, in: Capsule())
-                        }
-                    }
-                    .padding()
-                    Spacer()
                 }
             }
 
@@ -126,16 +100,47 @@ struct MediaPlayerView: View {
         return nil
     }
 
+    private func videoPlayerScaffold<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea(edges: webFailed ? [] : .all)
+            .overlay(alignment: .top) {
+                VStack(alignment: .trailing, spacing: 12) {
+                    HStack {
+                        Spacer()
+                        closeButton
+                    }
+                    if case .nasVideo(let entries, _, _) = source, entries.count > 1 {
+                        HStack(spacing: 12) {
+                            Button { switchNASVideo(offset: -1) } label: { Image(systemName: "chevron.left") }
+                                .disabled(nasIndex <= 0)
+                            Text("\(nasIndex + 1)/\(entries.count)").font(.caption.monospacedDigit())
+                            Button { switchNASVideo(offset: 1) } label: { Image(systemName: "chevron.right") }
+                                .disabled(nasIndex >= entries.count - 1)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .glassEffect(.regular, in: Capsule())
+                    }
+                }
+                .padding(.horizontal, 16).padding(.top, 8)
+        }
+    }
+
     private var floatingCloseButton: some View {
-        Button { dismiss() } label: {
-            Image(systemName: "chevron.left")
+        closeButton.padding(.leading, 16).padding(.top, 12)
+    }
+
+    private var closeButton: some View {
+        Button { closePlayback() } label: {
+            Image(systemName: "xmark")
                 .font(.body.weight(.semibold))
                 .foregroundStyle(.white)
                 .frame(width: 40, height: 40)
                 .glassEffect(.regular, in: Circle())
         }
         .accessibilityIdentifier("player.close")
-        .padding(.leading, 16).padding(.top, 12)
+        .accessibilityLabel("返回")
     }
 
     private func ambientLoadingView(item: ParsedItem) -> some View {
@@ -158,11 +163,8 @@ struct MediaPlayerView: View {
                                   definitionID: defID, font: .headline, fontSize: 17,
                                   foregroundColor: .white, alignment: .center)
                         .padding(.horizontal, 28)
-                    HStack(spacing: 14) {
-                        Button("查看原始网页", systemImage: "safari") { showInspect = true }
-                        Button("返回") { dismiss() }
-                    }
-                    .buttonStyle(.bordered).tint(.white)
+                    Button("查看原始网页", systemImage: "safari") { showInspect = true }
+                        .buttonStyle(.bordered).tint(.white)
                 }
             }
         }
@@ -222,6 +224,7 @@ struct MediaPlayerView: View {
                let dur = try? await item.asset.load(.duration), dur.seconds.isFinite, dur.seconds > 0 {
                 await p.seek(to: CMTime(seconds: dur.seconds * f, preferredTimescale: 600))
             }
+            guard hasStarted, !Task.isCancelled else { return }
             p.play()
         case .nasVideo(_, let initialIndex, _):
             nasIndex = initialIndex
@@ -238,12 +241,14 @@ struct MediaPlayerView: View {
     private func loadWebVideo(url: URL, title: String, thumbnail: URL?, defID: String?) async {
         activePageURL = url
         if let result = await session.extractVideo(url: url, definitionID: defID) {
+            guard hasStarted, !Task.isCancelled else { return }
             webResult = result
             let saved = ReadingHistory.find(in: context, url: url.absoluteString, fileType: .video)?.progress ?? 0
             let asset = result.headers.isEmpty ? AVURLAsset(url: result.streamURL)
                 : AVURLAsset(url: result.streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": result.headers])
             let p = AVPlayer(playerItem: AVPlayerItem(asset: asset))
             if saved > 2 { await p.seek(to: CMTime(seconds: saved, preferredTimescale: 600)) }
+            guard hasStarted, !Task.isCancelled else { return }
             player = p; p.play()
             let finalTitle = result.episodeNumber.map { "\(result.title ?? title) · 第\($0)集" } ?? title
             ReadingHistory.recordProgress(
@@ -256,9 +261,10 @@ struct MediaPlayerView: View {
     }
 
     private func advanceEpisode() {
-        guard case .web(let item, let d) = source, let nextURL = webResult?.nextPageURL else { return }
+        guard hasStarted, case .web(let item, let d) = source, let nextURL = webResult?.nextPageURL else { return }
         saveCurrentProgress(); player?.pause(); player = nil; webResult = nil
-        Task { await loadWebVideo(url: nextURL, title: item.title, thumbnail: item.thumbnail, defID: d) }
+        loadTask?.cancel()
+        loadTask = Task { await loadWebVideo(url: nextURL, title: item.title, thumbnail: item.thumbnail, defID: d) }
     }
 
     private func switchNASVideo(offset: Int) {
@@ -270,7 +276,7 @@ struct MediaPlayerView: View {
 
     private func playNASVideo(at index: Int) async {
         guard case .nasVideo(let entries, _, let clientID) = source, entries.indices.contains(index),
-              let client = await SMBClientRegistry.shared.client(for: clientID) else { return }
+              let client = await SMBClientRegistry.shared.client(for: clientID), hasStarted, !Task.isCancelled else { return }
         teardownNASPlayer()
         let entry = entries[index]
         activeTitle = entry.name
@@ -278,6 +284,10 @@ struct MediaPlayerView: View {
             let p = AVPlayer(playerItem: SMBStreamLoader.makePlayerItem(client: client, remotePath: entry.path))
             player = p; p.play()
         } else if let url = try? await client.temporaryFile(for: entry.path) {
+            guard hasStarted, !Task.isCancelled else {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                return
+            }
             tempFile = url
             let p = AVPlayer(playerItem: AVPlayerItem(url: url))
             player = p; p.play()
@@ -293,7 +303,7 @@ struct MediaPlayerView: View {
 
     private func playNASAudio(at index: Int) async {
         guard case .nasAudio(let entries, _, let clientID) = source, entries.indices.contains(index),
-              let client = await SMBClientRegistry.shared.client(for: clientID) else { return }
+              let client = await SMBClientRegistry.shared.client(for: clientID), hasStarted, !Task.isCancelled else { return }
         let entry = entries[index]
         activeTitle = (entry.name as NSString).deletingPathExtension
         startAudio(item: SMBStreamLoader.makePlayerItem(client: client, remotePath: entry.path))
@@ -348,7 +358,15 @@ struct MediaPlayerView: View {
         timeObserver = nil
     }
 
+    private func closePlayback() {
+        cleanup()
+        dismiss()
+    }
+
     private func cleanup() {
+        guard hasStarted else { return }
+        hasStarted = false
+        player?.pause()
         loadTask?.cancel(); session.cancel()
         saveCurrentProgress(); teardownAudioObserver(); teardownNASPlayer()
     }
@@ -356,6 +374,58 @@ struct MediaPlayerView: View {
     private func formatTime(_ seconds: Double) -> String {
         let s = max(0, Int(seconds))
         return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+}
+
+// Unlike onDisappear, this lifetime ends only when the playback page is removed,
+// not when AVKit presents fullscreen or a retry replaces AVPlayerSurface.
+private struct PlayerLifetime: UIViewControllerRepresentable {
+    let player: AVPlayer?
+    let onDismantle: @MainActor () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onDismantle: onDismantle) }
+    func makeUIViewController(context: Context) -> LifetimeController {
+        let controller = LifetimeController()
+        controller.player = player
+        return controller
+    }
+    func updateUIViewController(_ controller: LifetimeController, context: Context) {
+        controller.player = player
+        context.coordinator.onDismantle = onDismantle
+    }
+    static func dismantleUIViewController(_ controller: LifetimeController, coordinator: Coordinator) {
+        let cleanup = coordinator.onDismantle
+        Task { @MainActor in cleanup() }
+    }
+
+    // Pause at the beginning of an interactive navigation dismissal as well.
+    // Presenting AVKit fullscreen or an inspector must keep the player alive.
+    final class LifetimeController: UIViewController {
+        weak var player: AVPlayer?
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            var ancestor: UIViewController? = self
+            while let current = ancestor {
+                if current.isMovingFromParent || current.isBeingDismissed {
+                    let wasPlaying = (player?.rate ?? 0) > 0
+                    player?.pause()
+                    if wasPlaying {
+                        transitionCoordinator?.animate(alongsideTransition: nil) { [weak player] transition in
+                            if transition.isCancelled { player?.play() }
+                        }
+                    }
+                    break
+                }
+                ancestor = current.parent
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        var onDismantle: @MainActor () -> Void
+        init(onDismantle: @escaping @MainActor () -> Void) { self.onDismantle = onDismantle }
     }
 }
 

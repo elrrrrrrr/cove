@@ -43,8 +43,9 @@ struct FeedView: View {
     // Shared presentation & chrome state
     @State private var viewerTarget: ViewerTarget?
     @State private var favoriteURLs: Set<String> = []
-    @State private var showFloatingBar = true
-    @State private var lastScrollY: CGFloat = 0
+    @State private var categoriesExpanded = false
+    @State private var posterItem: ParsedItem?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var feedbackCount = 0
 
     init(site: BookmarkSite) {
@@ -96,12 +97,20 @@ struct FeedView: View {
             }
         }
         .appSurface(theme)
-        .navigationTitle(title)
+        .navigationTitle(hasCategories && !showWebFallback ? "" : title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
-        .overlay(alignment: .bottom) { floatingThumbBar }
+        .safeAreaInset(edge: .top, spacing: 0) { feedControls }
         .sensoryFeedback(.impact(flexibility: .soft), trigger: feedbackCount)
         .onChange(of: favorites, initial: true) { _, list in favoriteURLs = Set(list.map(\.pageURLString)) }
+        .onDisappear {
+            guard viewerTarget == nil && posterItem == nil && subFeedTarget == nil && !showInspectSheet else { return }
+            session.cancel()
+        }
+        .navigationDestination(item: $posterItem) { item in
+            PosterPreview(item: item, definitionID: parser.definitionID, siteName: title)
+                .coveZoomDestination(id: "web:\(item.pageURL.absoluteString)", in: zoomNS)
+        }
         .navigationDestination(item: $viewerTarget) { target in
             ResourceRouter(target: target).coveZoomDestination(id: target.id, in: zoomNS)
         }
@@ -183,10 +192,6 @@ struct FeedView: View {
                 }
             }
             .refreshable { await session.refresh() }
-            .onDisappear {
-                guard viewerTarget == nil && subFeedTarget == nil && !showInspectSheet else { return }
-                session.cancel()
-            }
         }
     }
 
@@ -202,7 +207,10 @@ struct FeedView: View {
             },
             onTap: {
                 feedbackCount += 1
-                if parser.itemKind == .navLink {
+                categoriesExpanded = false
+                if parser.itemKind == .video, layout == .portrait, item.thumbnail != nil {
+                    posterItem = item
+                } else if parser.itemKind == .navLink {
                     subFeedTarget = SubFeedTarget(name: item.title, url: item.pageURL)
                 } else {
                     viewerTarget = .webItem(item, kind: parser.itemKind, definitionID: parser.definitionID, siteName: title)
@@ -215,6 +223,9 @@ struct FeedView: View {
             if session.canLoadMore, index >= max(0, count - 4) { session.loadNextPage() }
         }
         .contextMenu {
+            if parser.itemKind == .video, item.thumbnail != nil {
+                Button("预览海报", systemImage: "photo") { posterItem = item }
+            }
             if parser.itemKind != .navLink {
                 let isFav = favoriteURLs.contains(item.pageURL.absoluteString)
                 Button(isFav ? "取消收藏" : "收藏", systemImage: isFav ? "heart.slash" : "heart") {
@@ -313,91 +324,149 @@ struct FeedView: View {
         .buttonStyle(SpringPressButtonStyle())
     }
 
-    // MARK: - Thumb-Zone Floating Liquid Glass Bar
+    // MARK: - Category & Search Controls
+
+    private var hasCategories: Bool {
+        parser.categories.count > 1 && parser.itemKind != .navLink
+    }
+
+    private var hasSearch: Bool {
+        if case .nas = source { return true }
+        return parser.searchURLTemplate != nil
+    }
 
     @ViewBuilder
-    private var floatingThumbBar: some View {
-        let hasCategories = parser.categories.count > 1 && parser.itemKind != .navLink
-        let hasSearch = parser.searchURLTemplate != nil || { if case .nas = source { return true }; return false }()
-        if showFloatingBar && (hasCategories || hasSearch) && !showWebFallback {
-            HStack(spacing: 10) {
-                if searchExpanded {
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("搜索", text: $searchText)
-                            .submitLabel(.search)
-                            .onSubmit { runSearch() }
-                        Button {
-                            withAnimation(.snappy) {
-                                searchExpanded = false; searchText = ""
-                                if searchActiveURL != nil {
-                                    searchActiveURL = nil
-                                    reloadCategory(urlString: activeCategoryURL)
-                                }
-                            }
-                        } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+    private var feedControls: some View {
+        if !showWebFallback && searchExpanded {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("搜索", text: $searchText)
+                    .accessibilityIdentifier("feed.search.field")
+                    .submitLabel(.search)
+                    .onSubmit { runSearch() }
+                Button {
+                    withAnimation(.snappy) {
+                        searchExpanded = false
+                        clearSearch()
                     }
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .glassEffect(.regular, in: Capsule())
-                } else if hasCategories {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            ForEach(parser.categories, id: \.urlString) { cat in
-                                let active = isCategoryActive(cat)
-                                Button {
-                                    feedbackCount += 1
-                                    selectCategory(cat.urlString)
-                                } label: {
-                                    Text(cat.name)
-                                        .font(.caption.weight(active ? .semibold : .medium))
-                                        .foregroundStyle(active ? Color.white : theme.textColor)
-                                        .padding(.horizontal, 12).padding(.vertical, 8)
-                                        .background(active ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.clear), in: Capsule())
+                } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                .accessibilityLabel("关闭搜索")
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .glassEffect(.regular, in: Capsule())
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private var categoryAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.38, bounce: 0.2)
+    }
+
+    private var categoryTitle: some View {
+        let current = parser.categories.first(where: isCategoryActive)?.name ?? "全部"
+        return Button {
+            feedbackCount += 1
+            withAnimation(categoryAnimation) {
+                if searchExpanded { clearSearch() }
+                searchExpanded = false
+                categoriesExpanded = true
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(current == "全部" ? title : current)
+                    .font(.headline).lineLimit(1).truncationMode(.tail)
+                Image(systemName: "chevron.down")
+                    .font(.caption.bold()).foregroundStyle(.secondary)
+            }
+            .frame(height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(SpringPressButtonStyle())
+        .accessibilityIdentifier("feed.categories")
+        .accessibilityLabel("\(title)，分类")
+        .accessibilityValue("\(current)，已收起")
+    }
+
+    private var categoryStrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                GlassEffectContainer(spacing: 4) {
+                    HStack(spacing: 6) {
+                        ForEach(parser.categories, id: \.urlString) { category in
+                            let selected = isCategoryActive(category)
+                            Button {
+                                feedbackCount += 1
+                                withAnimation(categoryAnimation) { categoriesExpanded = false }
+                                if !selected || searchActiveURL != nil {
+                                    searchText = ""
+                                    selectCategory(category.urlString)
                                 }
-                                .buttonStyle(.plain)
+                            } label: {
+                                Text(category.name)
+                                    .font(.footnote.weight(.medium))
+                                    .lineLimit(1)
+                                    .foregroundStyle(selected ? Color.accentColor : theme.textColor)
+                                    .padding(.horizontal, 12)
+                                    .frame(minWidth: 51, minHeight: 30)
+                                    .glassEffect(.regular.tint(selected ? Color.accentColor.opacity(0.16) : nil).interactive(), in: Capsule())
+                                    .frame(height: 44).contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .id(category.urlString)
+                            .accessibilityIdentifier("feed.category.\(category.name)")
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                         }
-                        .padding(4)
                     }
-                    .glassEffect(.regular, in: Capsule())
-                }
-                if hasSearch && !searchExpanded {
-                    Button {
-                        withAnimation(.snappy) { searchExpanded = true }
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.body.weight(.medium))
-                            .frame(width: 42, height: 42)
-                            .glassEffect(.regular, in: Circle())
-                    }
-                    .buttonStyle(SpringPressButtonStyle())
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .scrollIndicators(.hidden)
+            .defaultScrollAnchor(.center, for: .alignment)
+            .onAppear {
+                if let current = parser.categories.first(where: isCategoryActive) {
+                    proxy.scrollTo(current.urlString, anchor: .center)
+                }
+            }
         }
+        .frame(width: hSize == .regular ? 320 : 174, height: 44)
+        .accessibilityAction(.escape) { categoriesExpanded = false }
     }
 
     // MARK: - Helpers & Actions
 
     private func scrollCanvas<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         ScrollView {
-            content().padding(.bottom, 76)
+            content().padding(.bottom, 24)
         }
+        .scrollEdgeEffectStyle(.hard, for: .bottom)
         .accessibilityIdentifier("feed.scroll")
-        .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in
-            let delta = y - lastScrollY
-            if abs(delta) > 12 {
-                withAnimation(.easeInOut(duration: 0.2)) { showFloatingBar = delta < 0 || y < 30 }
-                lastScrollY = y
-            }
-        }
     }
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        if hasCategories && !showWebFallback {
+            ToolbarItem(placement: .principal) {
+                ZStack {
+                    if categoriesExpanded {
+                        categoryStrip
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.75).combined(with: .opacity))
+                    } else {
+                        categoryTitle
+                    }
+                }
+            }
+        }
         ToolbarItemGroup(placement: .topBarTrailing) {
+            if hasSearch && !showWebFallback {
+                Button {
+                    withAnimation(categoryAnimation) {
+                        categoriesExpanded = false
+                        searchExpanded.toggle()
+                        if !searchExpanded { clearSearch() }
+                    }
+                } label: { Image(systemName: "magnifyingglass") }
+                .accessibilityLabel("搜索")
+                .accessibilityIdentifier("feed.search")
+            }
             if case .nas(_, let client, _, let onDisconnect) = source {
                 Button("断开") {
                     Task { await client.disconnect() }
@@ -440,6 +509,14 @@ struct FeedView: View {
     private func reloadCategory(urlString: String) {
         guard let url = URL(string: urlString) else { return }
         session.loadCatalog(url: url, parser: parser, forceRefresh: true)
+    }
+
+    private func clearSearch() {
+        searchText = ""
+        if searchActiveURL != nil {
+            searchActiveURL = nil
+            reloadCategory(urlString: activeCategoryURL)
+        }
     }
 
     private func runSearch() {
