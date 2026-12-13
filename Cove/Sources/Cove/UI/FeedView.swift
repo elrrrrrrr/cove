@@ -399,7 +399,7 @@ struct FeedView: View {
                                 withAnimation(categoryAnimation) { categoriesExpanded = false }
                                 if !selected || searchActiveURL != nil {
                                     searchText = ""
-                                    selectCategory(category.urlString)
+                                    selectCategory(category)
                                 }
                             } label: {
                                 Text(category.name)
@@ -493,13 +493,18 @@ struct FeedView: View {
         session.loadCatalog(url: url, parser: parser)
     }
 
-    private func isCategoryActive(_ cat: SiteParserCategory) -> Bool {
-        activeCategoryURL == cat.urlString || activeCategoryURL.hasSuffix(cat.urlString)
+    // Resolve against the entry so searches and pagination cannot change relative category links.
+    private var categoryBase: URL? {
+        guard case .web(let entry, _, _) = source else { return nil }
+        return URL(string: entry)
     }
 
-    private func selectCategory(_ rawURL: String) {
-        let base = session.resolvedBaseURL ?? URL(string: activeCategoryURL)
-        guard let url = WebURLSafety.resolveURL(rawURL, relativeTo: rawURL.hasPrefix("http") ? nil : base) else { return }
+    private func isCategoryActive(_ category: SiteParserCategory) -> Bool {
+        category.matches(activeCategoryURL, relativeTo: categoryBase)
+    }
+
+    private func selectCategory(_ category: SiteParserCategory) {
+        guard let url = category.url(relativeTo: categoryBase) else { return }
         activeCategoryURL = url.absoluteString
         searchActiveURL = nil
         parser = SiteParserRegistry.parser(for: url.absoluteString, definitionID: parser.definitionID)

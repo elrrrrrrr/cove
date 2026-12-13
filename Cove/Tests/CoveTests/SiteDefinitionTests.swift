@@ -4,6 +4,21 @@ import WebKit
 
 @MainActor
 final class SiteDefinitionTests: XCTestCase {
+    func testCategorySelectionMatchesOneResolvedURL() throws {
+        let base = try XCTUnwrap(URL(string: "https://media.example/"))
+        let root = SiteParserCategory(name: "全部", urlString: "/")
+        let action = SiteParserCategory(name: "动作", urlString: "action/")
+        let filtered = SiteParserCategory(name: "精选", urlString: "/action/?sort=top")
+        let categories = [root, action, filtered]
+        for category in categories {
+            let url = try XCTUnwrap(category.url(relativeTo: base))
+            XCTAssertEqual(categories.filter { $0.matches(url.absoluteString, relativeTo: base) }, [category])
+        }
+        XCTAssertTrue(root.matches("https://media.example", relativeTo: base))
+        XCTAssertFalse(action.matches("https://other.example/action/", relativeTo: base))
+        XCTAssertFalse(action.matches("https://media.example/archive/action/", relativeTo: base))
+    }
+
     private func demoFixture() throws -> SiteDefinition {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "demo", withExtension: "site", subdirectory: "Sites"))
         return try SiteDefinition.decode(String(contentsOf: url, encoding: .utf8))

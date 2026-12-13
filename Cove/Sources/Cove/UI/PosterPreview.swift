@@ -47,7 +47,9 @@ struct PosterPreview: View {
 
                 HStack {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(item.title).font(.title2.bold()).lineLimit(2)
+                        ItemTitleView(title: item.title, titleImage: item.titleImage, referer: item.pageURL,
+                                      definitionID: definitionID, font: .title2.bold(), fontSize: 22,
+                                      foregroundColor: .white)
                         let metadata = [item.extra, item.duration].filter { !$0.isEmpty }.joined(separator: " · ")
                         if !metadata.isEmpty {
                             Text(metadata).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)

@@ -112,10 +112,10 @@ struct MediaPlayerView: View {
                     }
                     if case .nasVideo(let entries, _, _) = source, entries.count > 1 {
                         HStack(spacing: 12) {
-                            Button { switchNASVideo(offset: -1) } label: { Image(systemName: "chevron.left") }
+                            Button { selectNASVideo(at: nasIndex - 1) } label: { Image(systemName: "chevron.left") }
                                 .disabled(nasIndex <= 0)
                             Text("\(nasIndex + 1)/\(entries.count)").font(.caption.monospacedDigit())
-                            Button { switchNASVideo(offset: 1) } label: { Image(systemName: "chevron.right") }
+                            Button { selectNASVideo(at: nasIndex + 1) } label: { Image(systemName: "chevron.right") }
                                 .disabled(nasIndex >= entries.count - 1)
                         }
                         .foregroundStyle(.white)
@@ -125,10 +125,6 @@ struct MediaPlayerView: View {
                 }
                 .padding(.horizontal, 16).padding(.top, 8)
         }
-    }
-
-    private var floatingCloseButton: some View {
-        closeButton.padding(.leading, 16).padding(.top, 12)
     }
 
     private var closeButton: some View {
@@ -173,7 +169,7 @@ struct MediaPlayerView: View {
     private var audioPlayerBody: some View {
         VStack(spacing: 28) {
             HStack {
-                floatingCloseButton
+                closeButton.padding(.leading, 16).padding(.top, 12)
                 Spacer()
             }
             Spacer()
@@ -193,10 +189,10 @@ struct MediaPlayerView: View {
             }.padding(.horizontal, 32)
             HStack(spacing: 36) {
                 if case .nasAudio(let entries, _, _) = source {
-                    Button { switchNASAudio(offset: -1) } label: { Image(systemName: "backward.fill").font(.title2) }
+                    Button { selectNASAudio(at: nasIndex - 1) } label: { Image(systemName: "backward.fill").font(.title2) }
                         .disabled(nasIndex <= 0)
                     Button { toggleAudioPlay() } label: { Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 60)) }
-                    Button { switchNASAudio(offset: 1) } label: { Image(systemName: "forward.fill").font(.title2) }
+                    Button { selectNASAudio(at: nasIndex + 1) } label: { Image(systemName: "forward.fill").font(.title2) }
                         .disabled(nasIndex >= entries.count - 1)
                 } else {
                     Button { toggleAudioPlay() } label: { Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 60)) }
@@ -227,14 +223,12 @@ struct MediaPlayerView: View {
             guard hasStarted, !Task.isCancelled else { return }
             p.play()
         case .nasVideo(_, let initialIndex, _):
-            nasIndex = initialIndex
-            await playNASVideo(at: initialIndex)
+            selectNASVideo(at: initialIndex)
         case .localAudio(let url, let title):
             activeTitle = title
             startAudio(item: AVPlayerItem(url: url))
         case .nasAudio(_, let initialIndex, _):
-            nasIndex = initialIndex
-            await playNASAudio(at: initialIndex)
+            selectNASAudio(at: initialIndex)
         }
     }
 
@@ -267,16 +261,17 @@ struct MediaPlayerView: View {
         loadTask = Task { await loadWebVideo(url: nextURL, title: item.title, thumbnail: item.thumbnail, defID: d) }
     }
 
-    private func switchNASVideo(offset: Int) {
-        let next = nasIndex + offset
+    private func selectNASVideo(at next: Int) {
         guard case .nasVideo(let entries, _, _) = source, entries.indices.contains(next) else { return }
         nasIndex = next
-        loadTask?.cancel(); loadTask = Task { await playNASVideo(at: next) }
+        loadTask?.cancel()
+        loadTask = Task { await playNASVideo(at: next) }
     }
 
     private func playNASVideo(at index: Int) async {
         guard case .nasVideo(let entries, _, let clientID) = source, entries.indices.contains(index),
-              let client = await SMBClientRegistry.shared.client(for: clientID), hasStarted, !Task.isCancelled else { return }
+              let client = await SMBClientRegistry.shared.client(for: clientID),
+              hasStarted, index == nasIndex, !Task.isCancelled else { return }
         teardownNASPlayer()
         let entry = entries[index]
         activeTitle = entry.name
@@ -284,7 +279,7 @@ struct MediaPlayerView: View {
             let p = AVPlayer(playerItem: SMBStreamLoader.makePlayerItem(client: client, remotePath: entry.path))
             player = p; p.play()
         } else if let url = try? await client.temporaryFile(for: entry.path) {
-            guard hasStarted, !Task.isCancelled else {
+            guard hasStarted, index == nasIndex, !Task.isCancelled else {
                 try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
                 return
             }
@@ -294,16 +289,17 @@ struct MediaPlayerView: View {
         }
     }
 
-    private func switchNASAudio(offset: Int) {
-        let next = nasIndex + offset
+    private func selectNASAudio(at next: Int) {
         guard case .nasAudio(let entries, _, _) = source, entries.indices.contains(next) else { return }
         nasIndex = next
-        loadTask?.cancel(); loadTask = Task { await playNASAudio(at: next) }
+        loadTask?.cancel()
+        loadTask = Task { await playNASAudio(at: next) }
     }
 
     private func playNASAudio(at index: Int) async {
         guard case .nasAudio(let entries, _, let clientID) = source, entries.indices.contains(index),
-              let client = await SMBClientRegistry.shared.client(for: clientID), hasStarted, !Task.isCancelled else { return }
+              let client = await SMBClientRegistry.shared.client(for: clientID),
+              hasStarted, index == nasIndex, !Task.isCancelled else { return }
         let entry = entries[index]
         activeTitle = (entry.name as NSString).deletingPathExtension
         startAudio(item: SMBStreamLoader.makePlayerItem(client: client, remotePath: entry.path))
@@ -346,9 +342,7 @@ struct MediaPlayerView: View {
     }
 
     private func teardownNASPlayer() {
-        player?.pause()
-        SMBStreamLoader.cancel(in: player?.currentItem?.asset)
-        player?.replaceCurrentItem(with: nil)
+        player?.stopAndDetach()
         player = nil
         if let file = tempFile { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()); tempFile = nil }
     }
@@ -374,6 +368,25 @@ struct MediaPlayerView: View {
     private func formatTime(_ seconds: Double) -> String {
         let s = max(0, Int(seconds))
         return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+}
+
+@MainActor
+extension AVPlayer {
+    func stopAndDetach() {
+        pause()
+        SMBStreamLoader.cancel(in: currentItem?.asset)
+        replaceCurrentItem(with: nil)
+    }
+
+    func pauseForDismissal() -> (@MainActor () -> Void)? {
+        let wasPlaying = rate > 0
+        pause()
+        guard wasPlaying, let item = currentItem else { return nil }
+        return { [weak self, weak item] in
+            guard let self, let item, self.currentItem === item else { return }
+            self.play()
+        }
     }
 }
 
@@ -408,11 +421,9 @@ private struct PlayerLifetime: UIViewControllerRepresentable {
             var ancestor: UIViewController? = self
             while let current = ancestor {
                 if current.isMovingFromParent || current.isBeingDismissed {
-                    let wasPlaying = (player?.rate ?? 0) > 0
-                    player?.pause()
-                    if wasPlaying {
-                        transitionCoordinator?.animate(alongsideTransition: nil) { [weak player] transition in
-                            if transition.isCancelled { player?.play() }
+                    if let resume = player?.pauseForDismissal() {
+                        transitionCoordinator?.animate(alongsideTransition: nil) { transition in
+                            if transition.isCancelled { resume() }
                         }
                     }
                     break
