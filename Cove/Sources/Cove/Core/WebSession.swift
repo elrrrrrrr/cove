@@ -396,16 +396,14 @@ final class WebSession {
             }
             let items = try decodeCatalog(data, base: base)
             guard id == generation, !Task.isCancelled else { return }
-            if append {
-                if items.isEmpty { paginationFailed = true; isLoadingMore = false; return }
-                allItems.append(contentsOf: items)
-                currentPage += 1
-            } else {
-                allItems = items
-                currentPage = 1
+            if append && items.isEmpty {
+                paginationFailed = true
+                isLoadingMore = false
+                return
             }
             if case .webNavigation(let npJS) = parser.paginationMode {
                 let nextHref = try? await WebScript.boundedString(npJS, in: webView)
+                guard id == generation, !Task.isCancelled else { return }
                 let resolved = WebURLSafety.resolveURL(nextHref, relativeTo: base)
                 nextPageURL = resolved != base ? resolved : nil
                 hasNextPage = false
@@ -413,6 +411,13 @@ final class WebSession {
                 nextPageURL = nil; hasNextPage = !items.isEmpty
             } else {
                 nextPageURL = nil; hasNextPage = false
+            }
+            if append {
+                allItems.append(contentsOf: items)
+                currentPage += 1
+            } else {
+                allItems = items
+                currentPage = 1
             }
             catalogState = .done(allItems)
             isLoadingMore = false

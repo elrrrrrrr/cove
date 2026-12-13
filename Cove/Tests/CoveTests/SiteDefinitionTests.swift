@@ -1,3 +1,4 @@
+import Synchronization
 import XCTest
 import WebKit
 @testable import Cove
@@ -68,14 +69,39 @@ final class SiteDefinitionTests: XCTestCase {
         XCTAssertNil(badIV)
     }
 
-    func testWebSessionExtractsLocalhostCatalogAndArticle() async throws {
+    func testStripResourceTagsPreservesPaginationLinksOnly() {
         let html = """
-        <html><body>
+        <head>
+          <link rel="stylesheet" href="/app.css">
+          <link rel="next" href="/list/2/">
+          <LINK REL='prev' HREF='/list/1/'>
+          <script src="/app.js"></script>
+        </head>
+        """
+        let stripped = WebURLSafety.stripResourceTags(html)
+        XCTAssertFalse(stripped.contains("stylesheet"))
+        XCTAssertFalse(stripped.contains("<script"))
+        XCTAssertTrue(stripped.contains(#"rel="next""#))
+        XCTAssertTrue(stripped.contains(#"REL='prev'"#))
+    }
+
+    func testCatalogRetriesEmptyNextPage() async throws {
+        let html = """
+        <html><head><link rel="next" href="/p2"></head><body>
         <article><h1>本地文章</h1><p>第一段正文。</p></article>
         <div class="card"><a href="/v/1"><img src="/t/1.jpg"><h3 class="title">示例视频</h3></a><span class="duration">03:21</span></div>
         </body></html>
         """
-        let server = try ArticleFixtureServer(routes: ["/": ("text/html; charset=utf-8", Data(html.utf8))])
+        let retry = Mutex(false)
+        let server = try ArticleFixtureServer { path in
+            let mime = "text/html; charset=utf-8"
+            if path == "/" { return (mime, Data(html.utf8)) }
+            guard path == "/p2" else { return nil }
+            let ready = retry.withLock { $0 }
+            let page = ready ? html.replacingOccurrences(of: "/v/1", with: "/v/2") : "<html><body></body></html>"
+            return (mime, Data(page.utf8))
+        }
+        defer { withExtendedLifetime(server) {} }
         let baseURL = try XCTUnwrap(URL(string: server.url + "/"))
 
         let def = SiteDefinition(
@@ -92,7 +118,8 @@ final class SiteDefinitionTests: XCTestCase {
                         "url": SiteField(selector: "a", attribute: "href"),
                         "thumbnail": SiteField(selector: "img", attribute: "src"),
                         "duration": SiteField(selector: ".duration", text: true)
-                    ])
+                    ]),
+                    pagination: SitePagination(mode: "nextLink", selector: "link[rel=next]", attribute: "href")
                 ),
                 SiteRule(
                     id: "article", role: "article",
@@ -122,5 +149,21 @@ final class SiteDefinitionTests: XCTestCase {
         XCTAssertEqual(items.first?.title, "示例视频")
         XCTAssertEqual(items.first?.duration, "03:21")
         XCTAssertEqual(items.first?.pageURL.path, "/v/1")
+
+        for attempt in 1...2 {
+            XCTAssertTrue(session.canLoadMore)
+            retry.withLock { $0 = attempt == 2 }
+            session.loadNextPage()
+            for _ in 0..<250 {
+                if !session.isLoadingMore { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertFalse(session.isLoadingMore)
+            XCTAssertEqual(session.paginationFailed, attempt == 1)
+            XCTAssertEqual(session.currentPage, attempt)
+        }
+        XCTAssertFalse(session.canLoadMore)
+        guard case .done(let pages) = session.catalogState else { return XCTFail("Missing pages") }
+        XCTAssertEqual(pages.map { $0.pageURL.path }, ["/v/1", "/v/2"])
     }
 }
