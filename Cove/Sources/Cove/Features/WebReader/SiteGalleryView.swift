@@ -6,7 +6,7 @@ struct SiteGalleryView: View {
     let definitionID: String?
     let siteName      : String
     let siteURLString : String
-    /// Non-nil when launched from BookmarkSite — used to apply custom JS overrides.
+    /// Non-nil when launched from BookmarkSite — used to open site configuration.
     let bookmarkSite  : BookmarkSite?
     init(site: BookmarkSite) {
         definitionID = site.definitionID
@@ -14,7 +14,7 @@ struct SiteGalleryView: View {
         siteURLString   = site.urlString
         bookmarkSite    = site
         _loader         = State(wrappedValue: Self.makeLoader())
-        _parser = State(initialValue: SiteParserRegistry.parser(for: site.urlString, definitionID: site.definitionID).applying(site.parserOverrides))
+        _parser = State(initialValue: SiteParserRegistry.parser(for: site.urlString, definitionID: site.definitionID))
         _navigation = State(initialValue: SiteCatalogNavigation(entryURLString: site.urlString))
         _savedLayout = AppStorage(wrappedValue: "", BrowserLayout.preferenceKey(source: "web", location: site.id.uuidString))
     }
@@ -70,7 +70,7 @@ struct SiteGalleryView: View {
         Binding(get: { layout }, set: { savedLayout = $0.rawValue })
     }
     private func refreshParser() {
-        parser = navigation.parser(definitionID: bookmarkSite?.definitionID ?? definitionID, overrides: bookmarkSite?.parserOverrides)
+        parser = navigation.parser(definitionID: bookmarkSite?.definitionID ?? definitionID)
         guard let url = siteURL else { return }
         loader.load(url: url, parser: parser, forceRefresh: true)
     }
@@ -86,7 +86,7 @@ struct SiteGalleryView: View {
         }
     }
 
-    var body: some View {
+    private var browserContent: some View {
         Group {
             if showWeb {
                 WebReaderView(url: loader.resolvedBaseURL ?? siteURL ?? URL(string: "https://example.com")!,
@@ -112,6 +112,10 @@ struct SiteGalleryView: View {
                 ParsingWebViewSheet(webView: loader.webView, request: request, status: loader.inspectionStatus)
             }
         }
+    }
+
+    private var observedContent: some View {
+        browserContent
         .task {
             guard let url = siteURL else { return }
             // Async cache pre-warm (disk I/O runs on actor, not main thread)
@@ -129,7 +133,6 @@ struct SiteGalleryView: View {
         .onChange(of: library.definitions) { _, _ in
             refreshParser()
         }
-        .onChange(of: bookmarkSite?.customParserConfig) { _, _ in refreshParser() }
         .onChange(of: bookmarkSite?.definitionID) { _, _ in refreshParser() }
         .onChange(of: loader.state, initial: true) { _, state in
             if case .done(let items) = state { automaticImages = isImageContent(items) }
@@ -138,6 +141,10 @@ struct SiteGalleryView: View {
         .task(id: "favorites") {
             favoriteURLCache = Set(allFavorites.map(\.pageURLString))
         }
+    }
+
+    private var searchableContent: some View {
+        observedContent
         .searchable(text: $searchText, isPresented: $isSearchActive,
                     placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索")
         .onSubmit(of: .search) { executeSearch() }
@@ -153,6 +160,10 @@ struct SiteGalleryView: View {
         } message: {
             Text("请在站点解析规则中配置包含 {keyword} 的搜索地址。")
         }
+    }
+
+    var body: some View {
+        searchableContent
         .refreshable { await loader.reloadAsync() }
         .alert("跳转到页码", isPresented: $showPageInput) {
             TextField("页码", text: $pageInputText)
@@ -285,16 +296,17 @@ struct SiteGalleryView: View {
 
     private func portraitLayout(_ items: [ParsedItem]) -> some View {
         let cols = Array(repeating: GridItem(.flexible(), spacing: 10), count: columns)
-        return Group {
-            LazyVGrid(columns: cols, spacing: 12) {
+        return LazyVGrid(columns: cols, spacing: 12) {
+            Section {
                 ForEach(items) { item in
                     portraitCard(for: item)
                 }
+            } footer: {
+                infiniteScrollFooter
             }
-            .scrollTargetLayout()
-            .padding(.horizontal, 12)
-            infiniteScrollFooter
         }
+        .scrollTargetLayout()
+        .padding(.horizontal, 12)
     }
 
     @ViewBuilder
@@ -511,10 +523,11 @@ struct SiteGalleryView: View {
             .frame(maxWidth: .infinity, minHeight: 60)
         } else if loader.canLoadMore || loader.isLoadingMore {
             // Show footer while loading OR when more pages are available.
-            // Keeping it visible during loading prevents the remove/re-add cycle
-            // that would cause onAppear to fire repeatedly (infinite loop).
+            // Keying on currentPage keeps identity stable during a load (preventing
+            // remove/re-add loops) while letting short pages re-trigger after appending.
             ProgressView()
                 .frame(maxWidth: .infinity, minHeight: 60)
+                .id("infinite-footer-page-\(loader.currentPage)")
                 .onAppear {
                     guard !loader.isLoadingMore else { return }
                     loader.loadMore()
@@ -1291,7 +1304,7 @@ private struct GalleryNavigationModifier: ViewModifier {
         content
             .sheet(isPresented: $showJSConfig) {
                 if let site = bookmarkSite {
-                    SiteConfigSheet(site: site)
+                    SiteConfigEditor(existing: site)
                 }
             }
             .navigationDestination(item: $extraNavTarget) { target in

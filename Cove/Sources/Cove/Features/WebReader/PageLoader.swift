@@ -42,11 +42,6 @@ final class PageLoader: NSObject {
         }
     }
 
-    /// Can navigate to previous page?
-    var canLoadPrevious: Bool {
-        !isLoadingMore && currentPage > 1
-    }
-
     var currentURL: URL?
     /// Cached resolved host from portal resolution — avoids re-fetching portal on category switch.
     private var resolvedHost: String?
@@ -73,7 +68,7 @@ final class PageLoader: NSObject {
     private(set) var webView: WKWebView {
         get {
             if let wv = _webView { return wv }
-            let wv = Self.createWebView()
+            let wv = WebScript.makeWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), allowsInlineMediaPlayback: true)
             wv.navigationDelegate = self
             _webView = wv
             // Host in off-screen UIWindow for navigation delegate + JS execution
@@ -83,12 +78,7 @@ final class PageLoader: NSObject {
             win.rootViewController = UIViewController()
             win.rootViewController?.view.addSubview(wv)
             _backgroundWindow = win
-            // Apply content blocker asynchronously
-            Task { [weak wv] in
-                if let list = try? await ContentBlocker.shared.ruleList() {
-                    wv?.configuration.userContentController.add(list)
-                }
-            }
+            syncBlocker(for: wv)
             return wv
         }
         set { _webView = newValue }
@@ -96,29 +86,14 @@ final class PageLoader: NSObject {
     private var _webView: WKWebView?
     private var parser   : SiteParser?
     private var allItems : [ParsedItem] = []
-    private var jsCalls: [UUID: PageJSCompletion] = [:]
     private var ajaxTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
+    private var blockerTask: Task<Void, Never>?
     private var loadID = UUID()
     private var refreshWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var loadTimeoutTask: Task<Void, Never>?
     private var isExtracting = false
     private var _backgroundWindow: UIWindow?
-
-    private static let mobileUserAgent =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-
-    private static func createWebView() -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
-        config.allowsInlineMediaPlayback = true
-        let prefs = WKWebpagePreferences()
-        prefs.allowsContentJavaScript = true
-        config.defaultWebpagePreferences = prefs
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
-        wv.customUserAgent = mobileUserAgent
-        return wv
-    }
 
     override init() {
         super.init()
@@ -148,11 +123,10 @@ final class PageLoader: NSObject {
     func load(url: URL, parser: SiteParser, forceRefresh: Bool = false) {
         loadTask?.cancel()
         ajaxTask?.cancel()
-        for call in jsCalls.values { call.finish(.failure(CancellationError())) }
-        jsCalls.removeAll()
         finishRefreshes()
         loadID = UUID()
         _webView?.stopLoading()
+        if let wv = _webView { syncBlocker(for: wv) }
         if forceRefresh || self.parser?.portal != parser.portal { resolvedHost = nil }
         self.parser     = parser
         self.currentURL = url
@@ -214,7 +188,7 @@ final class PageLoader: NSObject {
         log("fetchAndLoad: fetching \(url.absoluteString)")
         do {
             var request = URLRequest(url: url)
-            request.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue(WebScript.mobileUserAgent, forHTTPHeaderField: "User-Agent")
             for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
             request.timeoutInterval = 10
             let (data, response) = try await URLSession.shared.data(for: request)
@@ -226,7 +200,7 @@ final class PageLoader: NSObject {
             // Decode and scan HTML on a worker; only WebKit calls stay on MainActor.
             let preparation = Task.detached(priority: .userInitiated) { () -> String? in
                 guard !Task.isCancelled, let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else { return nil }
-                return transform == nil ? Self.stripResourceTags(html) : html
+                return transform == nil ? WebScript.stripResourceTags(html) : html
             }
             guard var html = await withTaskCancellationHandler(operation: { await preparation.value }, onCancel: { preparation.cancel() }) else {
                 guard generation == loadID, !Task.isCancelled else { return }
@@ -236,7 +210,7 @@ final class PageLoader: NSObject {
             if let transform {
                 let transformed = try await webView.callAsyncJavaScript(transform, arguments: ["html": html], in: nil, contentWorld: .page) as? String ?? html
                 guard generation == loadID, !Task.isCancelled else { return }
-                let stripping = Task.detached(priority: .userInitiated) { Self.stripResourceTags(transformed) }
+                let stripping = Task.detached(priority: .userInitiated) { WebScript.stripResourceTags(transformed) }
                 html = await withTaskCancellationHandler { await stripping.value } onCancel: { stripping.cancel() }
             }
             guard generation == loadID, !Task.isCancelled else { return }
@@ -249,12 +223,6 @@ final class PageLoader: NSObject {
             log("fetchAndLoad: error \(error.localizedDescription) → fallback to WebView")
             fallbackToWebView(url: url)
         }
-    }
-
-    nonisolated static func stripResourceTags(_ html: String) -> String {
-        html.replacingOccurrences(of: #"<script\b[^>]*>[\s\S]*?</script>"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"<script\b[^/]*/>"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"<link\b[^>]*>"#, with: "", options: .regularExpression)
     }
 
     private func resolvePortalAndLoad(url: URL, parser: SiteParser) async {
@@ -292,11 +260,14 @@ final class PageLoader: NSObject {
 
     /// If didFinish hasn't fired within 15 seconds, try extracting from whatever is loaded.
     private func startLoadTimeout() {
+        loadTimeoutTask?.cancel()
         loadTimeoutTask = Task {
             try? await Task.sleep(for: .seconds(15))
             guard !Task.isCancelled else { return }
             // Still loading — force extraction attempt
             if case .loading = state {
+                await extract()
+            } else if isLoadingMore {
                 await extract()
             }
         }
@@ -316,6 +287,16 @@ final class PageLoader: NSObject {
             guard state.isActive, !Task.isCancelled else { return }
             await withCheckedContinuation { refreshWaiters[id] = $0 }
         } onCancel: { Task { @MainActor in self.refreshWaiters.removeValue(forKey: id)?.resume() } }
+    }
+
+    private func syncBlocker(for wv: WKWebView) {
+        blockerTask?.cancel()
+        wv.configuration.userContentController.removeAllContentRuleLists()
+        guard ContentBlocker.isEnabled else { return }
+        blockerTask = Task { [weak wv] in
+            guard let wv else { return }
+            await ContentBlocker.sync(to: wv)
+        }
     }
 
     private func finishRefreshes() {
@@ -340,25 +321,19 @@ final class PageLoader: NSObject {
             ajaxTask = Task { await fetchAjaxPage(nextPage, js: js, thumbnailJS: thumbnailJS) }
         case .webNavigation:
             if let next = nextPageURL {
-                webView.load(URLRequest(url: next))
+                loadTask?.cancel()
+                loadTimeoutTask?.cancel()
+                isExtracting = false
+                log("loadMore: webNavigation → \(next.absoluteString)")
+                if p.needsJS {
+                    fallbackToWebView(url: next)
+                } else {
+                    loadTask = Task { await fetchAndLoad(url: next) }
+                }
             } else {
                 // Construct URL for next page by reloading at page N
                 goToPage(nextPage, parser: p)
             }
-        }
-    }
-
-    /// Load the previous page.
-    func loadPrevious() {
-        guard !isLoadingMore, currentPage > 1, let p = parser else { return }
-        let prevPage = currentPage - 1
-        isLoadingMore = true
-        switch p.paginationMode {
-        case .ajax(let js, let thumbnailJS):
-            ajaxTask?.cancel()
-            ajaxTask = Task { await fetchAjaxPage(prevPage, js: js, thumbnailJS: thumbnailJS) }
-        default:
-            goToPage(prevPage, parser: p)
         }
     }
 
@@ -393,7 +368,7 @@ final class PageLoader: NSObject {
         let generation = loadID
         log("fetchAjaxPage: page=\(page), webViewURL=\(webView.url?.absoluteString ?? "nil")")
         do {
-            let raw = try await runPageJS(js, page: page)
+            let raw = try await WebScript.boundedFunction(js, arguments: ["page": page], in: webView)
             guard generation == loadID, !Task.isCancelled else { return }
 
             guard let data = raw.data(using: .utf8) else {
@@ -401,7 +376,7 @@ final class PageLoader: NSObject {
             }
             let decoded  = try JSONDecoder().decode([RawItem].self, from: data)
             let base     = webView.url ?? currentURL!
-            let newItems = Array(decoded.compactMap { ParsedItem(from: $0, base: base) }.prefix(30))
+            let newItems = Array(decoded.compactMap { ParsedItem(from: $0, base: base) }.prefix(100))
             log("fetchAjaxPage: got \(newItems.count) items (raw=\(decoded.count))")
             if let first = newItems.first { log("fetchAjaxPage: first=\(first.pageURL.absoluteString)") }
             if let last = newItems.last { log("fetchAjaxPage: last=\(last.pageURL.absoluteString)") }
@@ -448,7 +423,7 @@ final class PageLoader: NSObject {
         let generation = loadID
         log("fetchThumbnails: starting for \(items.count) items")
         do {
-            let raw = try await runPageJS(js, page: 0)
+            let raw = try await WebScript.boundedFunction(js, arguments: ["page": 0], in: webView)
             guard generation == loadID, !Task.isCancelled else { return }
             guard let data = raw.data(using: .utf8),
                   let map = try? JSONSerialization.jsonObject(with: data) as? [String: String],
@@ -482,39 +457,6 @@ final class PageLoader: NSObject {
             guard generation == loadID, !Task.isCancelled else { return }
             log("fetchThumbnails: ERROR \(error.localizedDescription)")
         }
-    }
-
-    /// Shared helper: run async JS in the .page content world with a 15 s timeout.
-    private func runPageJS(_ js: String, page: Int) async throws -> String {
-        let id = UUID()
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { continuation in
-                let completion = PageJSCompletion(continuation)
-                jsCalls[id] = completion
-                completion.timeout = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(15))
-                    guard !Task.isCancelled else { return }
-                    self?.finishJS(id, result: .failure(URLError(.timedOut)))
-                }
-                webView.callAsyncJavaScript(js, arguments: ["page": page], in: nil, in: .page) { [weak self] result in
-                    let value: Result<String, Error>
-                    switch result {
-                    case .success(let raw):
-                        if let string = raw as? String { value = .success(string) }
-                        else if let bytes = try? JSONSerialization.data(withJSONObject: raw, options: [.fragmentsAllowed]),
-                                let string = String(data: bytes, encoding: .utf8) { value = .success(string) }
-                        else { value = .failure(SiteDefinitionError.invalid("分页脚本没有返回可解析的数据")) }
-                    case .failure(let error): value = .failure(error)
-                    }
-                    self?.finishJS(id, result: value)
-                }
-            }
-        } onCancel: { Task { @MainActor in self.finishJS(id, result: .failure(CancellationError())) } }
-    }
-
-    private func finishJS(_ id: UUID, result: Result<String, Error>) {
-        jsCalls.removeValue(forKey: id)?.finish(result)
     }
 
     // MARK: - JS extraction (page-1 / webNavigation pages)
@@ -558,7 +500,8 @@ final class PageLoader: NSObject {
             guard generation == loadID, !Task.isCancelled else { return }
             guard let jsonString = value as? String, let data = jsonString.data(using: .utf8) else {
                 log("extract: extractItemsJS returned nil/empty")
-                if !isMore { state = .done(allItems) }
+                if isMore { paginationFailed = true }
+                else { state = .done(allItems) }
                 isLoadingMore = false
                 isExtracting = false
                 return
@@ -566,35 +509,18 @@ final class PageLoader: NSObject {
             guard generation == loadID, !Task.isCancelled else { return }
             let raw      = try JSONDecoder().decode([RawItem].self, from: data)
             let base     = webView.url ?? currentURL!
-            let newItems = Array(raw.compactMap { ParsedItem(from: $0, base: base) }.prefix(30))
+            let newItems = Array(raw.compactMap { ParsedItem(from: $0, base: base) }.prefix(100))
             log("extract: got \(newItems.count) items (raw=\(raw.count))")
             if let first = newItems.first {
                 log("extract: first item: title=\(first.title), thumb=\(first.thumbnail?.absoluteString ?? "nil")")
-            }
-
-            // Pagination detection
-            switch parser.paginationMode {
-            case .none:
-                nextPageURL = nil
-                hasNextPage = false
-
-            case .webNavigation(let npJS):
-                let nextHref = try? await WebScript.evaluate(npJS, in: webView) as? String
-                guard generation == loadID, !Task.isCancelled else { return }
-                nextPageURL  = nextHref.flatMap { URL(string: $0) }
-                hasNextPage  = false
-
-            case .ajax:
-                nextPageURL = nil
-                hasNextPage = !newItems.isEmpty
             }
 
             // Initial load: replace (SWR refresh overwrites stale cache).
             // loadMore: append for infinite scroll.
             if isMore {
                 if newItems.isEmpty {
-                    // Page loaded but extracted nothing — treat as pagination failure
-                    // so the retry button appears instead of silently disappearing.
+                    // Page loaded but extracted nothing — preserve nextPageURL and mark
+                    // paginationFailed so the retry button retries the same page.
                     log("extract: isMore=true but 0 items — marking paginationFailed")
                     paginationFailed = true
                     isLoadingMore    = false
@@ -607,6 +533,26 @@ final class PageLoader: NSObject {
                 allItems = newItems
                 currentPage = 1
             }
+
+            // Pagination detection (only advance nextPageURL after extracting valid items)
+            switch parser.paginationMode {
+            case .none:
+                nextPageURL = nil
+                hasNextPage = false
+
+            case .webNavigation(let npJS):
+                let loadedURL = webView.url ?? currentURL
+                let nextHref = try? await WebScript.evaluate(npJS, in: webView) as? String
+                guard generation == loadID, !Task.isCancelled else { return }
+                let resolvedNext = nextHref.flatMap { URL(string: $0, relativeTo: loadedURL)?.absoluteURL }
+                nextPageURL  = (resolvedNext != nil && resolvedNext != loadedURL) ? resolvedNext : nil
+                hasNextPage  = false
+
+            case .ajax:
+                nextPageURL = nil
+                hasNextPage = !newItems.isEmpty
+            }
+
             let snapshot = allItems
 
             // Only cache first page to avoid storing huge accumulated data
@@ -622,21 +568,11 @@ final class PageLoader: NSObject {
             isLoadingMore = false
             isExtracting  = false
             log("extract: error \(error.localizedDescription)")
-            if !isMore { state = .failed("提取失败：\(error.localizedDescription)") }
+            if isMore { paginationFailed = true }
+            else { state = .failed("提取失败：\(error.localizedDescription)") }
         }
     }
 
-}
-
-@MainActor private final class PageJSCompletion {
-    private var continuation: CheckedContinuation<String, Error>?
-    var timeout: Task<Void, Never>?
-    init(_ continuation: CheckedContinuation<String, Error>) { self.continuation = continuation }
-    func finish(_ result: Result<String, Error>) {
-        timeout?.cancel(); timeout = nil
-        let pending = continuation; continuation = nil
-        pending?.resume(with: result)
-    }
 }
 
 // MARK: - WKNavigationDelegate
@@ -648,14 +584,22 @@ extension PageLoader: WKNavigationDelegate {
     nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         Task { @MainActor in
             guard (error as NSError).code != NSURLErrorCancelled else { return }
-            self.isLoadingMore = false
+            self.loadTimeoutTask?.cancel()
+            if self.isLoadingMore {
+                self.paginationFailed = true
+                self.isLoadingMore = false
+            }
             if case .loading = self.state { self.state = .failed(error.localizedDescription) }
         }
     }
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation _: WKNavigation!, withError error: Error) {
         Task { @MainActor in
             guard (error as NSError).code != NSURLErrorCancelled else { return }
-            self.isLoadingMore = false
+            self.loadTimeoutTask?.cancel()
+            if self.isLoadingMore {
+                self.paginationFailed = true
+                self.isLoadingMore = false
+            }
             if case .loading = self.state { self.state = .failed(error.localizedDescription) }
         }
     }
