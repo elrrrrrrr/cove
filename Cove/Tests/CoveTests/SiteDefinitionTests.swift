@@ -136,11 +136,8 @@ final class SiteDefinitionTests: XCTestCase {
         let parser = SiteParserRegistry.parser(definition: def, rule: def.rules[0])
         session.loadCatalog(url: baseURL, parser: parser)
 
-        for _ in 0..<250 {
-            if case .done = session.catalogState { break }
-            if case .failed(let err) = session.catalogState { XCTFail(err); break }
-            try await Task.sleep(for: .milliseconds(20))
-        }
+        defer { session.cancel() }
+        try await session.waitForCatalog()
 
         guard case .done(let items) = session.catalogState else {
             return XCTFail("Catalog did not finish loading")
@@ -154,10 +151,7 @@ final class SiteDefinitionTests: XCTestCase {
             XCTAssertTrue(session.canLoadMore)
             retry.withLock { $0 = attempt == 2 }
             session.loadNextPage()
-            for _ in 0..<250 {
-                if !session.isLoadingMore { break }
-                try await Task.sleep(for: .milliseconds(20))
-            }
+            try await session.waitForCatalog()
             XCTAssertFalse(session.isLoadingMore)
             XCTAssertEqual(session.paginationFailed, attempt == 1)
             XCTAssertEqual(session.currentPage, attempt)
@@ -165,5 +159,17 @@ final class SiteDefinitionTests: XCTestCase {
         XCTAssertFalse(session.canLoadMore)
         guard case .done(let pages) = session.catalogState else { return XCTFail("Missing pages") }
         XCTAssertEqual(pages.map { $0.pageURL.path }, ["/v/1", "/v/2"])
+    }
+}
+
+extension WebSession {
+    // Allow a cold simulator to launch WebKit and complete navigation and extraction.
+    func waitForCatalog() async throws {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while catalogState.isActive || isLoadingMore {
+            guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        if case .failed(let reason) = catalogState { throw SiteDefinitionError.invalid(reason) }
     }
 }
