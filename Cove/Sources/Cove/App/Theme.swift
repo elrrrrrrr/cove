@@ -67,11 +67,14 @@ extension View {
 // MARK: - Responsive Spring Press Style (0ms tap response)
 
 struct SpringPressButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.95 : 1)
             .opacity(configuration.isPressed ? 0.9 : 1)
-            .animation(.snappy(duration: 0.18, extraBounce: 0.08), value: configuration.isPressed)
+            .animation(reduceMotion ? .easeOut(duration: 0.12) :
+                (configuration.isPressed ? .smooth(duration: 0.12) : .spring(duration: 0.38, bounce: 0.3)),
+                       value: configuration.isPressed)
     }
 }
 

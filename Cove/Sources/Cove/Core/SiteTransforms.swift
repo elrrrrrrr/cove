@@ -105,6 +105,15 @@ enum PaginationMode: Sendable {
 struct SiteParserCategory: Sendable, Hashable {
     let name: String
     let urlString: String
+
+    func url(relativeTo base: URL?) -> URL? {
+        WebURLSafety.resolveURL(urlString, relativeTo: base)
+    }
+
+    func matches(_ active: String, relativeTo base: URL?) -> Bool {
+        guard let target = url(relativeTo: base), let current = URL(string: active) else { return false }
+        return target == current || (current.path.isEmpty && current.appendingPathComponent("/") == target)
+    }
 }
 
 struct SiteParser: Sendable {

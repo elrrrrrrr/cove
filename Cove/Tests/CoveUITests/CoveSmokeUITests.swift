@@ -9,6 +9,104 @@ final class CoveSmokeUITests: XCTestCase {
     }
 
     @MainActor
+    func testLocalFeedControlsStayAboveContent() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["E2E_LOCAL_CONTROLS"] == "1" else {
+            throw XCTSkip("Requires a local test catalog")
+        }
+        let siteName = try XCTUnwrap(env["E2E_FEED_NAME"])
+        let categoryName = try XCTUnwrap(env["E2E_FEED_CATEGORY"])
+        let resultTitle = try XCTUnwrap(env["E2E_FEED_RESULT"])
+        let app = XCUIApplication()
+        app.launch()
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(openSite(named: siteName, in: app))
+        let firstCard = app.descendants(matching: .any)["feed.card.0"].firstMatch
+        XCTAssertTrue(firstCard.waitForExistence(timeout: 20))
+        let categories = app.buttons["feed.categories"]
+        XCTAssertTrue(categories.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["feed.category.\(categoryName)"].exists)
+        let initialTop = firstCard.frame.minY
+        XCTAssertEqual(categories.frame.midX, app.navigationBars.firstMatch.frame.midX, accuracy: 3)
+        capture("分类标题居中")
+        categories.tap()
+        let category = app.buttons["feed.category.\(categoryName)"]
+        XCTAssertTrue(category.waitForExistence(timeout: 5))
+        XCTAssertEqual(firstCard.frame.minY, initialTop, accuracy: 1)
+        XCTAssertEqual(category.frame.midY, app.buttons["feed.search"].frame.midY, accuracy: 3)
+        XCTAssertLessThan(category.frame.maxY, firstCard.frame.minY)
+        XCTAssertTrue(app.tabBars.firstMatch.exists)
+        capture("分类位于内容上方")
+
+        category.tap()
+        XCTAssertTrue(app.staticTexts[resultTitle].waitForExistence(timeout: 10))
+        XCTAssertFalse(category.exists)
+        categories.tap()
+        XCTAssertTrue(category.waitForExistence(timeout: 3))
+        XCTAssertTrue(category.isSelected)
+        category.tap()
+        XCTAssertTrue(categories.waitForExistence(timeout: 3))
+        capture("分类切换")
+
+        app.buttons["feed.search"].tap()
+        let search = app.textFields["feed.search.field"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText(categoryName + "\n")
+        XCTAssertTrue(app.staticTexts[resultTitle].waitForExistence(timeout: 10))
+        capture("搜索结果")
+        app.buttons["关闭搜索"].tap()
+        XCTAssertTrue(categories.waitForExistence(timeout: 5))
+
+        for label in ["列表", "海报", "Bento"] {
+            app.buttons["feed.menu"].tap()
+            let option = app.buttons[label].firstMatch
+            XCTAssertTrue(option.waitForExistence(timeout: 3))
+            option.tap()
+            XCTAssertTrue(firstCard.waitForExistence(timeout: 5))
+            let settledLayout = NSPredicate { _, _ in
+                categories.frame.maxY < firstCard.frame.minY
+            }
+            expectation(for: settledLayout, evaluatedWith: nil)
+            waitForExpectations(timeout: 5)
+            capture("布局-" + label)
+            if label == "海报" {
+                firstCard.tap()
+                let close = app.buttons["poster.close"]
+                XCTAssertTrue(close.waitForExistence(timeout: 5))
+                capture("海报预览")
+                app.buttons["poster.background"].tap()
+                app.buttons["poster.page"].tap()
+                XCTAssertTrue(app.navigationBars["原始网页"].waitForExistence(timeout: 5))
+                app.buttons["完成"].tap()
+                app.buttons["poster.play"].tap()
+                let player = app.descendants(matching: .any)["player.surface"].firstMatch
+                XCTAssertTrue(player.waitForExistence(timeout: 15))
+                let window = try XCTUnwrap(app.windows.allElementsBoundByIndex.map(\.frame)
+                    .max { $0.width * $0.height < $1.width * $1.height })
+                XCTAssertEqual(player.frame.midY, window.midY, accuracy: 2)
+                XCTAssertTrue(app.buttons["player.close"].frame.intersects(player.frame))
+                capture("全屏视频")
+                app.buttons["player.close"].tap()
+                XCTAssertTrue(close.waitForExistence(timeout: 5))
+                close.tap()
+                XCTAssertTrue(firstCard.waitForExistence(timeout: 5))
+            }
+        }
+        returnHome(in: app)
+        XCTAssertTrue(app.tabBars.firstMatch.exists)
+    }
+
+    @MainActor
+    private func capture(_ name: String) {
+        if let path = ProcessInfo.processInfo.environment["E2E_SCREENSHOT_DIR"] {
+            let dir = URL(fileURLWithPath: path, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            saveScreenshot(to: dir, name: name)
+        }
+    }
+
+    @MainActor
     func testConfiguredSitesE2E() throws {
         let env = ProcessInfo.processInfo.environment
         guard let screenshotDir = env["E2E_SCREENSHOT_DIR"], !screenshotDir.isEmpty else {
@@ -52,6 +150,8 @@ final class CoveSmokeUITests: XCTestCase {
             let cardToTap = app.descendants(matching: .any)["feed.card.0"].firstMatch
             if cardToTap.waitForExistence(timeout: 5) {
                 cardToTap.tap()
+                let play = app.buttons["poster.play"]
+                if play.waitForExistence(timeout: 1) { play.tap() }
                 let closePlayer = app.buttons["player.close"].firstMatch
                 if closePlayer.waitForExistence(timeout: 20) {
                     Thread.sleep(forTimeInterval: 8.0)
@@ -228,6 +328,11 @@ final class CoveSmokeUITests: XCTestCase {
             if closeReader.exists && closeReader.isHittable {
                 closeReader.tap()
                 Thread.sleep(forTimeInterval: 0.8)
+                continue
+            }
+            let closePoster = app.buttons["poster.close"]
+            if closePoster.exists && closePoster.isHittable {
+                closePoster.tap()
                 continue
             }
             let closePlayer = app.buttons["player.close"].firstMatch

@@ -1,7 +1,27 @@
+import AVFoundation
 import XCTest
 @testable import Cove
 
 final class CoreTests: XCTestCase {
+    @MainActor
+    func testPlaybackDismissalAndCancellation() throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "demo", withExtension: "mp4",
+                                                         subdirectory: "examples/local-demo/assets"))
+        let player = AVPlayer(url: url)
+        XCTAssertNil(player.pauseForDismissal(), "Paused media must stay paused when a swipe is cancelled")
+        player.play()
+        let resume = try XCTUnwrap(player.pauseForDismissal())
+        XCTAssertEqual(player.rate, 0)
+        resume()
+        XCTAssertGreaterThan(player.rate, 0)
+        player.stopAndDetach()
+        XCTAssertNil(player.currentItem)
+        XCTAssertEqual(player.rate, 0)
+        player.replaceCurrentItem(with: AVPlayerItem(url: url))
+        resume()
+        XCTAssertEqual(player.rate, 0, "An old transition must not start a replacement item")
+    }
+
     func testBentoGrouperCoversAllItemsWithoutSkipping() {
         for count in [0, 1, 2, 3, 5, 10, 23] {
             for cols in [2, 3] {
