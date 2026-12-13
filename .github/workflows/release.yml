@@ -81,4 +81,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          gh release upload "$RELEASE_TAG" release/*.ipa release/*.sha256 --clobber
+          set -euo pipefail
+          cd release
+          ipa="Cove-${RELEASE_TAG#v}-unsigned.ipa"
+          sha256sum --check "$ipa.sha256"
+          test "$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release upload "$RELEASE_TAG" "$ipa" "$ipa.sha256" --clobber

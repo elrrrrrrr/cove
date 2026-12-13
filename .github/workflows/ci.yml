@@ -15,7 +15,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Run export policy tests
-        run: python3 scripts/test_export.py -v
+        run: |
+          python3 scripts/test_export.py -v
+          python3 scripts/test_release.py -v
+          python3 scripts/test_prepare_release.py -v
 
   build-and-test:
     name: Build and test (iOS)
@@ -67,3 +70,21 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             | xcbeautify
+
+  prepare-release:
+    name: Prepare release draft
+    needs: [export-policy, build-and-test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: cove-release-draft
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Create or refresh the unpublished candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/prepare_release.py
