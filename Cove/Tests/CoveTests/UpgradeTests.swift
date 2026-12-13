@@ -71,10 +71,10 @@ final class UpgradeTests: XCTestCase {
         let def = SiteDefinition(id: "news", name: "新闻", match: SiteMatch(hosts: ["127.0.0.1"]),
             entries: [SiteEntry(id: "news", name: "新闻", path: url.absoluteString, category: "news")], rules: [rule])
         session.loadCatalog(url: url, parser: SiteParserRegistry.parser(definition: def, rule: rule))
-        for _ in 0..<250 where session.catalogState.isActive { try await Task.sleep(for: .milliseconds(20)) }
+        try await session.waitForCatalog()
         XCTAssertTrue(session.canLoadMore)
         session.loadNextPage()
-        for _ in 0..<250 where session.isLoadingMore { try await Task.sleep(for: .milliseconds(20)) }
+        try await session.waitForCatalog()
         guard case .done(let items) = session.catalogState else { return XCTFail("未加载图文") }
         XCTAssertEqual(items.map(\.title), ["A", "B"])
         XCTAssertFalse(session.canLoadMore)
