@@ -9,9 +9,11 @@ GitHub 的 `xcode-27` runner 当前处于 preview；固定使用稳定版 Xcode 
 ## 合并与发布
 
 1. 通过 PR 合并代码到 `main`。涉及应用源码、资源、打包流程或项目配置的 PR 会验证真机 archive 和 IPA；单元测试等回归由 CI 负责。
-2. 在 GitHub → Releases → Draft a new release 中选择已准备好的提交，新建或选择 `v1.0.0` 这样的标签，填写标题与变更说明。
+2. `main` 的导出检查、构建和单元测试通过后，CI 为该提交准备一份 Release 草稿。首次版本为 `v1.0.0`，后续按最高正式版本递增补丁号。在 GitHub → Releases 打开草稿，核对目标提交、版本和更新日志。需要次版本或主版本时可以手动改标签。
 3. 点击 **Publish release**。`release.published` 事件触发 `IPA Release` workflow，编译该 Release 标签对应的提交。
-4. 构建完成后，自动将 `Cove-1.0.0-unsigned.ipa` 与同名 `.sha256` 附加到你发布的 Release。标题和变更说明由你维护。
+4. 构建完成后，自动将 `Cove-1.0.0-unsigned.ipa` 与同名 `.sha256` 附加到你发布的 Release。发布前会校验文件摘要和标签指向。
+
+新提交通过 CI 后会更新机器人草稿的目标提交和自动生成的说明。请将手写内容放在两个 `cove:generated-notes` 标记之外。修改版本号或删除标记可接管草稿。已有人工草稿、多份草稿、版本号被占用或提交已有标签时，自动准备会跳过。请在网页或使用自己的 GitHub 身份发布草稿。
 
 仅保存草稿、编辑说明或单独推送标签不会触发打包。发布后，附件需要等 Actions 构建完成才会出现；失败可在 Actions 重跑，重跑会替换该 Release 的同名 IPA 和校验文件。
 

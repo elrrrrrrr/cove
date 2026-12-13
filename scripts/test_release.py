@@ -63,7 +63,9 @@ class ReleasePackagingTests(unittest.TestCase):
                 self.info[key] = original
 
     def test_rejects_signatures_profiles_and_private_seeds(self):
-        for name in ['_CodeSignature/CodeResources', 'embedded.mobileprovision', 'Sites/private.site', 'BundledData/favorites.json']:
+        for name in ['_CodeSignature/CodeResources', 'embedded.mobileprovision', 'Sites/private.site',
+                     'BundledData/favorites.json', 'config/sites.json', 'Sites/extra.yaml',
+                     'LocalSiteTests/fixture.html', 'BundledData/other.json']:
             with self.subTest(name=name):
                 path = self.app / name
                 path.parent.mkdir(parents=True, exist_ok=True)

@@ -26,7 +26,10 @@ def package(archive: Path, output: Path) -> Path:
     for path in app.rglob('*'):
         if path.name in {'_CodeSignature', 'embedded.mobileprovision'}:
             raise ValueError('Archive must be built without signing')
-        if path.suffix.lower() == '.site' or path.name == 'favorites.json':
+        relative = path.relative_to(app)
+        if (path.suffix.lower() == '.site' or path.name.lower() in {'favorites.json', 'sites.json'}
+                or (not path.is_dir() and relative.parts[0].lower() in {'sites', 'bundleddata', 'localsitetests'}
+                    and relative.as_posix() != 'Sites/.staged')):
             raise ValueError('Private presets must not enter a public IPA')
         if path.is_symlink() and not path.resolve().is_relative_to(app.resolve()):
             raise ValueError('Application symlink escapes the bundle')
