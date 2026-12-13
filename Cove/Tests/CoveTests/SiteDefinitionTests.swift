@@ -95,6 +95,7 @@ final class SiteDefinitionTests: XCTestCase {
         let retry = Mutex(false)
         let server = try ArticleFixtureServer { path in
             let mime = "text/html; charset=utf-8"
+            if path == "/ready" { return (mime, Data("<title>ready</title>".utf8)) }
             if path == "/" { return (mime, Data(html.utf8)) }
             guard path == "/p2" else { return nil }
             let ready = retry.withLock { $0 }
@@ -133,10 +134,20 @@ final class SiteDefinitionTests: XCTestCase {
         )
 
         let session = WebSession()
+        defer { session.cancel() }
+        // Start the simulator's WebKit processes before measuring real pagination.
+        // A separate route leaves the catalog and its empty second page untouched.
+        let browser = session.webView
+        let readyURL = baseURL.appendingPathComponent("ready")
+        browser.load(URLRequest(url: readyURL))
+        let deadline = ContinuousClock.now + .seconds(60)
+        while browser.isLoading || browser.url != readyURL || browser.title != "ready" {
+            guard ContinuousClock.now < deadline else { return XCTFail("WebKit did not load the fixture readiness page") }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
         let parser = SiteParserRegistry.parser(definition: def, rule: def.rules[0])
         session.loadCatalog(url: baseURL, parser: parser)
-
-        defer { session.cancel() }
         try await session.waitForCatalog()
 
         guard case .done(let items) = session.catalogState else {
