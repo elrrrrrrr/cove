@@ -538,11 +538,15 @@ struct FeedView: View {
             context.delete(existing)
             ToastCenter.shared.show("已取消收藏", icon: "heart.slash")
         } else {
-            context.insert(FavoriteVideo(
+            let favorite = FavoriteVideo(
                 title: item.title, pageURLString: key, thumbnailURLString: item.thumbnail?.absoluteString,
                 duration: item.duration, siteName: title, isComic: parser.itemKind == .comic,
                 isArticle: parser.itemKind == .article, definitionID: parser.definitionID
-            ))
+            )
+            if favorite.isArticle, let data = item.articleSnapshot {
+                favorite.articleSnapshot = try? ArticleDocument.decode(data, base: item.pageURL, fallbackTitle: item.title).snapshot
+            }
+            context.insert(favorite)
             ToastCenter.shared.show("已收藏")
         }
         try? context.save()

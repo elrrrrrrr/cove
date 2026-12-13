@@ -6,6 +6,20 @@ enum ReaderSafetyError: LocalizedError {
     var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
 }
 
+enum ReaderFile {
+    static func read(_ url: URL, limit: Int) throws -> Data {
+        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? 0) <= limit else {
+            throw ReaderSafetyError.message("文件无效或超过大小限制")
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let bytes = try handle.read(upToCount: limit + 1) ?? Data()
+        guard bytes.count <= limit else { throw ReaderSafetyError.message("文件超过大小限制") }
+        return bytes
+    }
+}
+
 enum ReaderContainedPath {
     static func resolve(_ relative: String, under root: URL, relativeTo base: URL? = nil) throws -> URL {
         guard !relative.isEmpty, !relative.hasPrefix("/"), !relative.hasPrefix("\\"),
@@ -59,7 +73,7 @@ enum ReaderArchive {
             for entry in archive where !entry.path.hasPrefix("__MACOSX") && filter(entry) {
                 try Task.checkCancellation()
                 if entry.type == .directory { continue }
-                guard entry.type != .symlink, entry.uncompressedSize <= maxEntryBytes,
+                guard entry.type != .symlink, relatives.count < 20_000, entry.uncompressedSize <= min(maxEntryBytes, maxTotalBytes),
                       expanded <= maxTotalBytes - entry.uncompressedSize else {
                     throw ReaderSafetyError.message("压缩包超过安全解包限制")
                 }
@@ -75,7 +89,7 @@ enum ReaderArchive {
                     _ = try archive.extract(entry, bufferSize: 64 * 1024) { chunk in
                         try Task.checkCancellation()
                         let count = UInt64(chunk.count)
-                        guard entryBytes <= maxEntryBytes - count, expanded <= maxTotalBytes - count else {
+                        guard count <= min(maxEntryBytes, maxTotalBytes), entryBytes <= maxEntryBytes - count, expanded <= maxTotalBytes - count else {
                             throw ReaderSafetyError.message("压缩包超过安全解包限制")
                         }
                         entryBytes += count; expanded += count
@@ -137,6 +151,11 @@ struct OfflineFiles: Sendable {
         return path.hasPrefix("/") ? URL(fileURLWithPath: path) : nil
     }
 
+    func normalizedPath(_ path: String) -> String? {
+        guard let tail = suffix(path), contained(tail, root: root) != nil else { return nil }
+        if path.hasPrefix("/"), let legacy = contained(tail, root: legacyRoot), FileManager.default.fileExists(atPath: legacy.path) { return nil }
+        return "Offline/" + tail
+    }
     func deleteFile(path: String) {
         guard let file = url(for: path),
               (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return }

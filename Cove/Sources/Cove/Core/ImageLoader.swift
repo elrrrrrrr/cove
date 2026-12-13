@@ -105,7 +105,10 @@ private final class CoveDataLoader: Nuke.DataLoading, @unchecked Sendable {
                 box.append(chunk, response: response)
             } completion: { error in
                 if let error { completion(error); return }
-                let (encrypted, response) = box.take()
+                guard let (encrypted, response) = box.take() else {
+                    completion(URLError(.dataLengthExceedsMaximum))
+                    return
+                }
                 let decoded: Data? = if Self.looksLikePlainImage(encrypted) {
                     encrypted
                 } else {
@@ -138,18 +141,25 @@ private final class CoveDataLoader: Nuke.DataLoading, @unchecked Sendable {
 
     private final class DecryptBuffer: @unchecked Sendable {
         private let lock = NSLock()
-        private var data = Data()
+        private var data: Data? = Data()
         private var response: URLResponse?
         func append(_ chunk: Data, response: URLResponse) {
-            lock.withLock { data.append(chunk); self.response = response }
+            lock.withLock {
+                guard let count = data?.count, chunk.count <= 32 * 1024 * 1024 - count else {
+                    data = nil
+                    return
+                }
+                data?.append(chunk)
+                self.response = response
+            }
         }
-        func take() -> (Data, URLResponse?) {
-            lock.withLock { (data, response) }
+        func take() -> (Data, URLResponse?)? {
+            lock.withLock { data.map { ($0, response) } }
         }
     }
 
     private static func decodeDataURI(_ raw: String) -> Data? {
-        guard let comma = raw.firstIndex(of: ",") else { return nil }
+        guard raw.utf8.count <= 32 * 1024 * 1024, let comma = raw.firstIndex(of: ",") else { return nil }
         let meta = String(raw[..<comma]).lowercased()
         let body = String(raw[raw.index(after: comma)...])
         if meta.contains(";base64") {

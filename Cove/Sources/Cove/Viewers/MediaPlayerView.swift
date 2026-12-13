@@ -7,7 +7,7 @@ struct MediaPlayerView: View {
     enum Source {
         case web(item: ParsedItem, definitionID: String?)
         case localVideo(url: URL, history: ReadingHistory?)
-        case nasVideo(entries: [NASFileEntry], initialIndex: Int, clientID: String)
+        case nasVideo(entries: [NASFileEntry], initialIndex: Int, clientID: String, configID: String?)
         case localAudio(url: URL, title: String)
         case nasAudio(entries: [NASFileEntry], initialIndex: Int, clientID: String)
     }
@@ -21,6 +21,7 @@ struct MediaPlayerView: View {
     @State private var player: AVPlayer?
     @State private var webResult: VideoResult?
     @State private var webFailed = false
+    @State private var observationID = UUID()
     @State private var isPlaying = false
     @State private var showInspect = false
     @State private var activeTitle = ""
@@ -64,14 +65,15 @@ struct MediaPlayerView: View {
                         .accessibilityIdentifier("player.surface")
                 } else if webFailed {
                     let url = activePageURL ?? item.pageURL
-                    WebBrowserView(url: url)
-                        .overlay(alignment: .topLeading) {
+                    ParsingWebViewHost(webView: session.webView)
+                        .task(id: observationID) {
+                            await loadWebVideo(url: url, title: item.title, thumbnail: item.thumbnail,
+                                               defID: defID, observeCurrentPage: true)
+                        }
+                        .overlay(alignment: .bottom) {
                             Button("重试解析", systemImage: "arrow.clockwise") {
-                                webFailed = false
-                                loadTask?.cancel()
-                                loadTask = Task {
-                                    await loadWebVideo(url: url, title: item.title, thumbnail: item.thumbnail, defID: defID)
-                                }
+                                if session.webView.url == nil { session.webView.load(URLRequest(url: url)) }
+                                observationID = UUID()
                             }
                             .buttonStyle(.borderedProminent)
                             .padding()
@@ -110,7 +112,7 @@ struct MediaPlayerView: View {
                         Spacer()
                         closeButton
                     }
-                    if case .nasVideo(let entries, _, _) = source, entries.count > 1 {
+                    if case .nasVideo(let entries, _, _, _) = source, entries.count > 1 {
                         HStack(spacing: 12) {
                             Button { selectNASVideo(at: nasIndex - 1) } label: { Image(systemName: "chevron.left") }
                                 .disabled(nasIndex <= 0)
@@ -222,7 +224,7 @@ struct MediaPlayerView: View {
             }
             guard hasStarted, !Task.isCancelled else { return }
             p.play()
-        case .nasVideo(_, let initialIndex, _):
+        case .nasVideo(_, let initialIndex, _, _):
             selectNASVideo(at: initialIndex)
         case .localAudio(let url, let title):
             activeTitle = title
@@ -232,9 +234,9 @@ struct MediaPlayerView: View {
         }
     }
 
-    private func loadWebVideo(url: URL, title: String, thumbnail: URL?, defID: String?) async {
+    private func loadWebVideo(url: URL, title: String, thumbnail: URL?, defID: String?, observeCurrentPage: Bool = false) async {
         activePageURL = url
-        if let result = await session.extractVideo(url: url, definitionID: defID) {
+        if let result = await session.extractVideo(url: url, definitionID: defID, observeCurrentPage: observeCurrentPage) {
             guard hasStarted, !Task.isCancelled else { return }
             webResult = result
             let saved = ReadingHistory.find(in: context, url: url.absoluteString, fileType: .video)?.progress ?? 0
@@ -249,44 +251,60 @@ struct MediaPlayerView: View {
                 in: context, title: finalTitle, url: url.absoluteString, fileType: .video,
                 progress: saved, thumbnailURLString: thumbnail?.absoluteString, definitionID: defID, updateTitle: true
             )
-        } else {
+        } else if hasStarted && !Task.isCancelled {
             webFailed = true
         }
     }
 
     private func advanceEpisode() {
         guard hasStarted, case .web(let item, let d) = source, let nextURL = webResult?.nextPageURL else { return }
-        saveCurrentProgress(); player?.pause(); player = nil; webResult = nil
+        saveCurrentProgress(); player?.pause(); player = nil; webResult = nil; webFailed = false
         loadTask?.cancel()
         loadTask = Task { await loadWebVideo(url: nextURL, title: item.title, thumbnail: item.thumbnail, defID: d) }
     }
 
     private func selectNASVideo(at next: Int) {
-        guard case .nasVideo(let entries, _, _) = source, entries.indices.contains(next) else { return }
+        guard case .nasVideo(let entries, _, _, _) = source, entries.indices.contains(next) else { return }
+        saveCurrentProgress()
+        teardownNASPlayer()
         nasIndex = next
         loadTask?.cancel()
         loadTask = Task { await playNASVideo(at: next) }
     }
 
     private func playNASVideo(at index: Int) async {
-        guard case .nasVideo(let entries, _, let clientID) = source, entries.indices.contains(index),
+        guard case .nasVideo(let entries, _, let clientID, let configID) = source, entries.indices.contains(index),
               let client = await SMBClientRegistry.shared.client(for: clientID),
               hasStarted, index == nasIndex, !Task.isCancelled else { return }
         teardownNASPlayer()
         let entry = entries[index]
         activeTitle = entry.name
+        let item: AVPlayerItem
         if SMBStreamLoader.supportsVideo(path: entry.path) {
-            let p = AVPlayer(playerItem: SMBStreamLoader.makePlayerItem(client: client, remotePath: entry.path))
-            player = p; p.play()
-        } else if let url = try? await client.temporaryFile(for: entry.path) {
-            guard hasStarted, index == nasIndex, !Task.isCancelled else {
-                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            item = SMBStreamLoader.makePlayerItem(client: client, remotePath: entry.path)
+        } else {
+            do {
+                let url = try await client.temporaryFile(for: entry.path)
+                guard hasStarted, index == nasIndex, !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                    return
+                }
+                tempFile = url
+                item = AVPlayerItem(url: url)
+            } catch {
+                if !Task.isCancelled { ToastCenter.shared.show("无法加载视频"); closePlayback() }
                 return
             }
-            tempFile = url
-            let p = AVPlayer(playerItem: AVPlayerItem(url: url))
-            player = p; p.play()
         }
+        let p = AVPlayer(playerItem: item)
+        if let configID,
+           let fraction = ReadingHistory.find(in: context, filePath: entry.path, fileType: .video, nasConfigID: configID)?.clampedFraction,
+           fraction > 0, fraction < 0.99, let duration = try? await item.asset.load(.duration), duration.seconds.isFinite {
+            await p.seek(to: CMTimeMultiplyByFloat64(duration, multiplier: fraction))
+        }
+        guard hasStarted, !Task.isCancelled, index == nasIndex else { p.stopAndDetach(); return }
+        player = p
+        p.play()
     }
 
     private func selectNASAudio(at next: Int) {
@@ -332,6 +350,12 @@ struct MediaPlayerView: View {
         case .web(let item, let d):
             guard let url = activePageURL else { return }
             ReadingHistory.recordProgress(in: context, title: item.title, url: url.absoluteString, fileType: .video, progress: secs, definitionID: d)
+        case .nasVideo(let entries, _, _, let configID):
+            guard let configID, entries.indices.contains(nasIndex), let duration = p.currentItem?.duration.seconds,
+                  duration.isFinite, duration > 0 else { return }
+            let entry = entries[nasIndex]
+            ReadingHistory.recordProgress(in: context, title: entry.name, filePath: entry.path, fileType: .video,
+                                          progress: min(secs / duration, 1), nasConfigID: configID)
         case .localVideo(let url, let history):
             let dur = p.currentItem?.duration.seconds ?? 0
             guard dur.isFinite, dur > 0 else { return }

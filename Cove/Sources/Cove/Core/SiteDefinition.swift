@@ -63,6 +63,9 @@ struct SiteDefinition: Codable, Sendable, Equatable, Identifiable {
             }
             if rule.role == "article" { try check(rule.extract != nil, "图文详情需要 extract") }
             if let pagination = rule.pagination {
+                if let more = pagination.hasMoreExpression {
+                    try check(pagination.mode == "ajax" && !more.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "动态分页需要有效的结束条件")
+                }
                 try check(["none", "nextLink", "webNavigation", "ajax"].contains(pagination.mode), "未知分页方式：\(pagination.mode)")
                 try check(pagination.mode == "none" || pagination.selector != nil || pagination.script != nil || pagination.expression != nil, "分页需要选择器或脚本")
             }
@@ -96,7 +99,7 @@ struct SiteDefinition: Codable, Sendable, Equatable, Identifiable {
         encoder.options.allowUnicode = true
         let text = try encoder.encode(self)
         guard var node = try Yams.compose(yaml: text) else { return text }
-        let codeKeys: Set<String> = ["script", "expression", "preNavigateScript", "preNavigateExpression", "transformScript", "thumbnailScript"]
+        let codeKeys: Set<String> = ["script", "expression", "preNavigateScript", "preNavigateExpression", "transformScript", "thumbnailScript", "hasMoreExpression"]
         func format(_ node: inout Yams.Node) {
             if var mapping = node.mapping {
                 for index in mapping.indices {
@@ -302,7 +305,7 @@ enum SiteSchema {
         "presentation": ["layout", "mixedMedia", "episodeCountField", "episodeURLTemplate"],
         "extract": ["items", "fields", "script", "expression"],
         "field": ["selector", "text", "attribute", "fallbackAttributes", "all", "number", "resolveURL", "pattern", "capture", "value", "fields", "content"],
-        "pagination": ["mode", "selector", "attribute", "script", "expression", "thumbnailScript"],
+        "pagination": ["mode", "selector", "attribute", "script", "expression", "thumbnailScript", "hasMoreExpression"],
         "category": ["name", "path"],
         "request": ["capturePattern", "urlTemplate", "responsePattern", "exclude"],
         "portal": ["url", "base64Pattern", "dataPattern", "keyPattern", "urlPaths", "identityPaths", "identityPattern", "excludedHosts", "headers"],
@@ -346,6 +349,7 @@ struct SitePagination: Codable, Sendable, Equatable {
     var script: String?
     var expression: String?
     var thumbnailScript: String?
+    var hasMoreExpression: String?
 }
 
 struct SiteTextRequest: Codable, Sendable, Equatable {
@@ -428,6 +432,7 @@ struct ArticleDocument: Equatable, Sendable {
     let sourceURL: URL?
     let commentsURL: URL?
     let blocks: [ArticleBlock]
+    let snapshot: Data
 
     static func decode(_ data: Data, base: URL, fallbackTitle: String) throws -> Self {
         guard data.count <= 2 * 1024 * 1024 else { throw SiteDefinitionError.invalid("图文内容超过大小限制") }
@@ -467,7 +472,7 @@ struct ArticleDocument: Equatable, Sendable {
             publishedAt: String((raw.publishedAt ?? "").prefix(1024)),
             sourceURL: source,
             commentsURL: address(raw.commentsURL, base: base),
-            blocks: blocks
+            blocks: blocks, snapshot: try JSONEncoder().encode(raw)
         )
     }
 
@@ -478,15 +483,15 @@ struct ArticleDocument: Equatable, Sendable {
         return url
     }
 
-    private struct RawArticle: Decodable {
+    struct RawArticle: Codable {
         let title: String?; let author: String?; let publishedAt: String?
         let sourceURL: String?; let commentsURL: String?; let blocks: [RawArticleBlock]
     }
-    private struct RawArticleBlock: Decodable {
+    struct RawArticleBlock: Codable {
         let type: String; let text: String?; let runs: [ArticleRun]?
         let url: String?; let alt: String?; let level: Int?; let width: Double?; let height: Double?
     }
-    private struct ArticleRun: Decodable { let text: String; let url: String? }
+    struct ArticleRun: Codable { let text: String; let url: String? }
 }
 
 struct ArticleBlock: Identifiable, Equatable, Sendable {

@@ -122,7 +122,7 @@ extract:
 
 列表 `contentType` 为 `video / comic / navLink / article`；分别进入视频、漫画、目录子页面、原生图文阅读。`navLink` 用于继续浏览目录，图文正文使用 `article`。混合列表仍可通过长按查看网页详情。电子书、TXT、PDF、压缩漫画、图片和音乐继续使用本地/SMB 阅读播放能力。
 
-CSS 图文详情通常用 `blocks: {selector: article, content: true}`；手动构造块数组也可用 `all: true` 与嵌套 `fields`。JavaScript 返回相同对象，块类型为 `paragraph / heading / image / quote / code / link`，文字可用 `text` 或 `runs: [{text, url?}]`，图片使用 `url` 和可选尺寸、说明。完整字段、边界和示例见[图文契约](html-to-native.md#3-复杂页面改用-javascript)。
+CSS 图文详情通常用 `blocks: {selector: article, content: true}`；手动构造块数组也可用 `all: true` 与嵌套 `fields`。JavaScript 返回相同对象，块类型为 `paragraph / heading / image / quote / code / link`，文字可用 `text` 或 `runs: [{text, url?}]`，图片使用 `url` 和可选尺寸、说明。列表项也可以直接携带符合相同约定的 `article` 对象。打开时优先使用内嵌正文，收藏后可离线阅读文字。远程图片仍可能需要联网。完整字段、边界和示例见[图文契约](html-to-native.md#3-复杂页面改用-javascript)。
 
 图文阅读支持本地收藏、置顶、历史和进度恢复。普通链接和评论在原网页查看；`sourceURL` 可进入外部原文的原生阅读。没有适用规则时使用语义正文选择器兜底，失败可查看原始网页。
 
@@ -142,7 +142,7 @@ pagination:
 - `none`：不分页。
 - `nextLink`：CSS 选择器读取下一页地址。
 - `webNavigation`：`script` 返回下一页地址，或 `expression` 使用完整表达式。
-- `ajax`：`script` 为异步函数体，可使用 `page` 数字，返回与列表相同的数组或 JSON 文本。可选 `thumbnailScript` 使用相同调用方式，返回页面 URL 到 data URI 的字典。
+- `ajax`：`script` 为异步函数体，可使用 `page` 数字，返回与列表相同的数组或 JSON 文本。可选 `thumbnailScript` 使用相同调用方式，返回页面 URL 到 data URI 的字典。可选的 `hasMoreExpression` 在首次提取及每次请求后执行，必须返回布尔值。返回 `false` 表示列表结束。空页仍有后续内容时可以重试，已展示的网址不会重复追加。
 
 规则可配置 `searchURLTemplate`（`{keyword}` 占位）、`categories`（`name / path` 数组）。`presentation.layout` 为 `bento / portrait / list`；`mixedMedia: true` 启用长按网页详情；可选 `episodeCountField: duration / extra / title` 和 `episodeURLTemplate`（`{url}`、`{episode}`）提供列表选集。
 

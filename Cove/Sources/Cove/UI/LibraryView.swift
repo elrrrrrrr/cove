@@ -112,7 +112,7 @@ struct LibraryView: View {
             ForEach(items) { fav in
                 if let url = fav.pageURL {
                     let parsed = ParsedItem(title: fav.title, pageURL: url, thumbnail: fav.thumbnailURL,
-                                            duration: fav.duration, extra: fav.siteName)
+                                            duration: fav.duration, extra: fav.siteName, articleSnapshot: fav.articleSnapshot)
                     let target = ViewerTarget.webItem(parsed, kind: fav.contentKind, definitionID: fav.definitionID, siteName: fav.siteName)
                     MediaCard(item: parsed, mode: .bento(.small), isFavorited: true, definitionID: fav.definitionID) {
                         viewerTarget = target

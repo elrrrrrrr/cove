@@ -48,16 +48,16 @@ struct ResourceRouter: View {
                 ContentUnavailableView("离线文件路径无效", systemImage: "doc.badge.ellipsis")
             }
 
-        case .nasFile(let entry, let siblings, let index, let clientID, _):
+        case .nasFile(let entry, let siblings, let index, let clientID, let configID):
             switch entry.fileType {
             case .video:
-                MediaPlayerView(source: .nasVideo(entries: siblings, initialIndex: index, clientID: clientID))
+                MediaPlayerView(source: .nasVideo(entries: siblings, initialIndex: index, clientID: clientID, configID: configID))
             case .audio:
                 MediaPlayerView(source: .nasAudio(entries: siblings, initialIndex: index, clientID: clientID))
             case .image:
                 ImageGalleryView(source: .nasImages(entries: siblings, initialIndex: index, clientID: clientID))
             default:
-                NASTempFileOpener(entry: entry, clientID: clientID)
+                NASTempFileOpener(entry: entry, clientID: clientID, configID: configID)
             }
 
         case .webURL(let url):
@@ -89,7 +89,7 @@ struct ResourceRouter: View {
         case .video: MediaPlayerView(source: .localVideo(url: fileURL, history: history))
         case .audio: MediaPlayerView(source: .localAudio(url: fileURL, title: title))
         case .cbz, .cbr: ImageGalleryView(source: .localCBZ(url: fileURL, history: history))
-        case .txt: DocumentReaderView(source: .txt(url: fileURL, history: history))
+        case .txt: TXTReaderView(fileURL: fileURL, historyItem: history)
         case .pdf: DocumentReaderView(source: .pdf(url: fileURL, history: history))
         case .epub: DocumentReaderView(source: .epub(url: fileURL, history: history))
         default: ContentUnavailableView("不支持的文件格式", systemImage: "doc.questionmark")
@@ -102,6 +102,9 @@ struct ResourceRouter: View {
 private struct NASTempFileOpener: View {
     let entry: NASFileEntry
     let clientID: String
+    let configID: String?
+    @Environment(\.modelContext) private var context
+    @State private var history: ReadingHistory?
     @State private var localURL: URL?
     @State private var error: String?
 
@@ -109,10 +112,10 @@ private struct NASTempFileOpener: View {
         Group {
             if let localURL {
                 switch entry.fileType {
-                case .cbz, .cbr: ImageGalleryView(source: .localCBZ(url: localURL, history: nil))
-                case .txt: DocumentReaderView(source: .txt(url: localURL, history: nil))
-                case .pdf: DocumentReaderView(source: .pdf(url: localURL, history: nil))
-                case .epub: DocumentReaderView(source: .epub(url: localURL, history: nil))
+                case .cbz, .cbr: ImageGalleryView(source: .localCBZ(url: localURL, history: history))
+                case .txt: TXTReaderView(fileURL: localURL, historyItem: history)
+                case .pdf: DocumentReaderView(source: .pdf(url: localURL, history: history))
+                case .epub: DocumentReaderView(source: .epub(url: localURL, history: history))
                 default: ContentUnavailableView("不支持的文件类型", systemImage: "doc.questionmark")
                 }
             } else if let error {
@@ -125,7 +128,17 @@ private struct NASTempFileOpener: View {
             guard localURL == nil else { return }
             do {
                 guard let client = await SMBClientRegistry.shared.client(for: clientID) else { throw SMBError.notConnected }
-                localURL = try await client.temporaryFile(for: entry.path)
+                let file = try await client.temporaryFile(for: entry.path)
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+                    return
+                }
+                if let configID, [.txt, .pdf, .epub, .cbz, .cbr].contains(entry.fileType) {
+                    history = ReadingHistory.find(in: context, filePath: entry.path, fileType: entry.fileType, nasConfigID: configID)
+                        ?? ReadingHistory.recordProgress(in: context, title: entry.name, filePath: entry.path,
+                                                         fileType: entry.fileType, progress: 0, nasConfigID: configID)
+                }
+                localURL = file
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
             }

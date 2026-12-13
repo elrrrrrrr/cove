@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SwiftData
 import UniformTypeIdentifiers
@@ -47,6 +48,7 @@ final class FavoriteVideo {
     var definitionID: String?
     var isComic: Bool = false
     var isArticle: Bool = false
+    @Attribute(.externalStorage) var articleSnapshot: Data?
     var addedAt: Date
     var isPinned: Bool = false
     var pinOrder: Int = 0
@@ -111,7 +113,7 @@ final class ReadingHistory {
 
     var progressSummary: String {
         if isWebVideoPlayback {
-            let total = Int(max(0, progress.isFinite ? progress : 0))
+            let total = Int(min(Double(Int32.max), max(0, progress.isFinite ? progress : 0)))
             let hours = total / 3600, mins = (total % 3600) / 60, secs = total % 60
             return hours > 0
                 ? String(format: "%d:%02d:%02d", hours, mins, secs)
@@ -150,7 +152,7 @@ final class ReadingHistory {
         }
         return candidates.first {
             (fileType == nil || $0.fileType == fileType) &&
-            (nasConfigID == nil || $0.nasConfigID == nasConfigID)
+            $0.nasConfigID == nasConfigID
         }
     }
 
@@ -379,8 +381,10 @@ enum BrowserLayout: String, CaseIterable, Identifiable, Codable, Sendable {
         case .navLink, .article: .list
         }
     }
+    static let preferencePrefix = "browserLayout."
     static func preferenceKey(source: String, location: String) -> String {
-        "browserLayout.\(source).\(location.utf8.reduce(0) { ($0 &<< 5) &+ $0 &+ Int($1) })"
+        let context = [source, location].map { "\($0.utf8.count):\($0)" }.joined()
+        return preferencePrefix + SHA256.hash(data: Data(context.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -393,10 +397,11 @@ struct ParsedItem: Identifiable, Hashable, Sendable, Codable {
     let extra: String
     let extraTags: [String]
     let titleImage: URL?
+    let articleSnapshot: Data?
 
-    enum CodingKeys: String, CodingKey { case title, pageURL, thumbnail, duration, extra, titleImage }
+    enum CodingKeys: String, CodingKey { case title, pageURL, thumbnail, duration, extra, titleImage, articleSnapshot }
 
-    init(title: String, pageURL: URL, thumbnail: URL?, duration: String, extra: String, titleImage: URL? = nil) {
+    init(title: String, pageURL: URL, thumbnail: URL?, duration: String, extra: String, titleImage: URL? = nil, articleSnapshot: Data? = nil) {
         self.title = title
         self.pageURL = pageURL
         self.thumbnail = thumbnail
@@ -404,6 +409,7 @@ struct ParsedItem: Identifiable, Hashable, Sendable, Codable {
         self.extra = extra
         self.extraTags = Self.parseTags(extra)
         self.titleImage = titleImage
+        self.articleSnapshot = articleSnapshot
     }
 
     init(from decoder: Decoder) throws {
@@ -415,6 +421,7 @@ struct ParsedItem: Identifiable, Hashable, Sendable, Codable {
         self.duration = try c.decode(String.self, forKey: .duration)
         self.extra = extraValue
         self.extraTags = Self.parseTags(extraValue)
+        self.articleSnapshot = try c.decodeIfPresent(Data.self, forKey: .articleSnapshot)
         self.titleImage = try c.decodeIfPresent(URL.self, forKey: .titleImage)
     }
 

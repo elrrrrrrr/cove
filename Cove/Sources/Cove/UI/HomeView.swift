@@ -15,7 +15,7 @@ struct HomeView: View {
 
     private var columns: Int { hSize == .regular ? 3 : 2 }
     private var latestHistory: ReadingHistory? { histories.first }
-    private var recentHistories: [ReadingHistory] { Array(histories.prefix(hSize == .regular ? 12 : 6)) }
+    private var recentHistories: [ReadingHistory] { Array(histories.dropFirst().prefix(hSize == .regular ? 12 : 6)) }
 
     var body: some View {
         NavigationStack {
@@ -37,7 +37,7 @@ struct HomeView: View {
                     }
 
                     if let latest = latestHistory {
-                        sectionHeader("继续观看")
+                        sectionHeader(latest.fileType == .video ? "继续观看" : latest.fileType == .audio ? "继续收听" : "继续阅读")
                         continueCard(latest)
                     }
 

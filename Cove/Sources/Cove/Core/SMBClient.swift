@@ -49,7 +49,9 @@ actor SMBClientRegistry {
     private var clients: [String: SMBClient] = [:]
 
     func register(_ client: SMBClient) { clients[client.cacheIdentity] = client }
-    func unregister(_ client: SMBClient) { clients.removeValue(forKey: client.cacheIdentity) }
+    func unregister(_ client: SMBClient) {
+        if clients[client.cacheIdentity] === client { clients.removeValue(forKey: client.cacheIdentity) }
+    }
     func client(for identity: String) -> SMBClient? { clients[identity] }
 }
 
@@ -199,10 +201,9 @@ enum SMBFileRead {
             try Task.checkCancellation()
             let len = min(chunkBytes, Int(size) - result.count)
             let chunk = try await source.readRange(at: path, offset: UInt64(result.count), length: len)
-            guard chunk.count <= len else { throw SMBError.invalidRange }
+            guard !chunk.isEmpty, chunk.count <= len else { throw SMBError.invalidRange }
             result.append(chunk)
             progress?(Double(result.count) / Double(max(size, 1)))
-            if chunk.count < len { break }
         }
         return result
     }

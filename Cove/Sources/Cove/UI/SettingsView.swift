@@ -9,6 +9,7 @@ struct SettingsView: View {
     @Environment(\.modelContext) private var context
 
     @AppStorage(AppTheme.storageKey) private var theme: AppTheme = .cinemaDark
+    @AppStorage("contentBlockerEnabled") private var blockerEnabled = true
     @State private var store = SiteDefinitionStore.shared
     @State private var sync = FolderSyncManager.shared
 
@@ -53,6 +54,7 @@ struct SettingsView: View {
 
                 // 2. Site Management
                 Section("站点配置（.site）") {
+                    ForEach(store.issues, id: \.self) { Text($0).foregroundStyle(.red) }
                     Button("导入 .site 配置", systemImage: "square.and.arrow.down") { showSiteImporter = true }
                     ForEach(sites) { site in
                         HStack {
@@ -94,24 +96,28 @@ struct SettingsView: View {
                 // 4. SideStore-Compatible Folder Sync + JSON Backup
                 Section("iCloud Drive 文件夹同步（SideStore 兼容）") {
                     if let name = sync.folderName {
+                        Toggle("自动同步", isOn: $sync.automatic)
+                        if sync.hasConflicts { Text("存在同步冲突，已保留恢复副本").foregroundStyle(.orange) }
                         LabeledContent("同步目录", value: name)
-                        if let date = sync.lastSyncAt {
+                        if let date = sync.lastSync {
                             LabeledContent("上次同步", value: date.formatted(.relative(presentation: .named)))
                         }
                         Button(sync.isSyncing ? "同步中…" : "立即同步", systemImage: "arrow.triangle.2.circlepath") {
-                            Task { await sync.syncNow(context: context) }
+                            Task { await sync.synchronize() }
                         }.disabled(sync.isSyncing)
                         Button("断开目录同步", role: .destructive) { sync.disconnect() }
                     } else {
                         Button("选择 iCloud Drive 同步目录", systemImage: "folder") { showSyncFolderPicker = true }
                     }
-                    if let syncErr = sync.lastError { Text(syncErr).font(.caption).foregroundStyle(.red) }
+                    if let syncErr = sync.errorDetails { Text(syncErr).font(.caption).foregroundStyle(.red) }
                     Button("导出 JSON 备份（不含密码）", systemImage: "square.and.arrow.up") { exportBackup() }
                     Button("导入 JSON 备份", systemImage: "square.and.arrow.down") { showBackupImporter = true }
                 }
 
                 // 5. Storage & Reset
                 Section("存储") {
+                    Toggle("网页内容拦截", isOn: $blockerEnabled)
+                    NavigationLink("网站登录管理") { SiteLoginManagementView() }
                     Button("清除图片与网页缓存", systemImage: "trash") { clearCaches() }
                     Button("清空全部本地数据", systemImage: "exclamationmark.triangle", role: .destructive) {
                         showClearConfirm = true
@@ -126,13 +132,13 @@ struct SettingsView: View {
                 handleSiteFile(res)
             }
             .fileImporter(isPresented: $showSyncFolderPicker, allowedContentTypes: [.folder]) { res in
-                if case .success(let url) = res { Task { await sync.connect(folderURL: url, context: context) } }
+                if case .success(let url) = res { Task { await sync.connect(url) } }
             }
             .fileImporter(isPresented: $showBackupImporter, allowedContentTypes: [.json]) { res in
                 handleBackupImport(res)
             }
             .fileExporter(isPresented: $showBackupExporter, document: backupDocument, contentType: .json, defaultFilename: "cove-backup.json") { _ in }
-            .confirmationDialog("清空全部站点、收藏、历史、离线与 NAS 记录？", isPresented: $showClearConfirm, titleVisibility: .visible) {
+            .confirmationDialog("清空本机站点、登录数据、收藏、历史、离线文件与 NAS 凭据并断开同步？", isPresented: $showClearConfirm, titleVisibility: .visible) {
                 Button("确认清空", role: .destructive) { clearAllData() }
             }
             .alert("操作失败", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
@@ -185,7 +191,7 @@ struct SettingsView: View {
 
     private func exportBackup() {
         do {
-            let data = try CoveSyncPayload.encode(try CoveSyncPayload.snapshot(from: context))
+            let data = try ConfigBackup.captureAll(context: context).json()
             backupDocument = JSONBackupDocument(data: data)
             showBackupExporter = true
         } catch { self.error = error.localizedDescription }
@@ -196,28 +202,38 @@ struct SettingsView: View {
             let url = try res.get()
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            try CoveSyncPayload.merge(try CoveSyncPayload.decode(Data(contentsOf: url)), into: context)
+            guard !sync.isSyncing else { throw ReaderSafetyError.message("同步中，请稍后再导入备份") }
+            try ConfigBackup.decode(ReaderFile.read(url, limit: 64 * 1024 * 1024)).mergeImport(into: context)
             ToastCenter.shared.show("已导入备份")
         } catch { self.error = error.localizedDescription }
     }
 
     private func clearCaches() {
         CoveImagePipeline.clearCache()
-        WKWebsiteDataStore.default().removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
-        ToastCenter.shared.show("已清除缓存")
+        WebSession.clearVideoCache()
+        Task {
+            await SiteWebSession.dataStore.removeData(ofTypes: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache], modifiedSince: .distantPast)
+            ToastCenter.shared.show("已清除缓存")
+        }
     }
 
     private func clearAllData() {
-        for cfg in nasConfigs { NASKeychain.delete(for: cfg.id) }
-        try? context.delete(model: BookmarkSite.self)
-        try? context.delete(model: FavoriteVideo.self)
-        try? context.delete(model: ReadingHistory.self)
-        try? context.delete(model: OfflineItem.self)
-        try? context.delete(model: NASConfig.self)
-        try? context.save()
-        try? OfflineFiles.shared.clear()
-        sync.disconnect()
-        clearCaches()
+        guard !sync.isSyncing else { error = "同步中，请稍后再试"; return }
+        let ids = nasConfigs.map(\.id)
+        do {
+            let empty = ConfigBackup(exportDate: Date(),
+                settings: SettingsBackup(readerFontSize: 17, readerTheme: theme.rawValue, contentBlockerEnabled: true),
+                sites: [], nasConfigs: [], siteDefinitions: [], favorites: [], histories: [], offlineItems: [], preferences: [:])
+            try empty.applySynchronized(to: context)
+            sync.clearLocalState()
+            for id in ids { NASKeychain.delete(for: id) }
+            CoveImagePipeline.clearCache()
+            WebSession.clearVideoCache()
+            Task {
+                await SiteWebSession.dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+            }
+            try OfflineFiles.shared.clear()
+        } catch { self.error = error.localizedDescription }
     }
 }
 

@@ -9,7 +9,18 @@ enum WebURLSafety {
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     static func isWebURL(_ url: URL) -> Bool {
-        ["http", "https"].contains(url.scheme?.lowercased() ?? "") && url.host() != nil
+        ["http", "https"].contains(url.scheme?.lowercased() ?? "") && url.host() != nil && url.user == nil && url.password == nil
+    }
+
+    static func fetchTextData(_ request: URLRequest, limit: Int = 8 * 1024 * 1024) async throws -> (Data, URLResponse) {
+        let (stream, response) = try await URLSession.shared.bytes(for: request)
+        guard response.expectedContentLength <= limit else { throw URLError(.dataLengthExceedsMaximum) }
+        var bytes = Data()
+        for try await byte in stream {
+            guard bytes.count < limit else { throw URLError(.dataLengthExceedsMaximum) }
+            bytes.append(byte)
+        }
+        return (bytes, response)
     }
 
     static func isMediaURL(_ url: URL) -> Bool {
@@ -119,7 +130,7 @@ enum WebScript {
     @MainActor
     static func makeWebView(allowsInlineMediaPlayback: Bool = true, gestures: Bool = false) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = SiteWebSession.dataStore
         config.allowsInlineMediaPlayback = allowsInlineMediaPlayback
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
@@ -250,7 +261,8 @@ final class WebSession {
         guard window == nil,
               let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
         let win = UIWindow(windowScene: scene)
-        win.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        win.frame = scene.effectiveGeometry.coordinateSpace.bounds
+        wv.frame = win.bounds
         win.windowLevel = .init(rawValue: -1)
         win.isHidden = false
         win.rootViewController = UIViewController()
@@ -275,11 +287,14 @@ final class WebSession {
     private struct VideoCacheEntry { let result: VideoResult; let date: Date }
     private static var videoCache: [String: VideoCacheEntry] = [:]
 
+    static func clearVideoCache() { videoCache.removeAll() }
+
     func cancel() {
         generation = UUID()
         catalogTask?.cancel(); catalogTask = nil
         pageTask?.cancel(); pageTask = nil
         _webView?.stopLoading()
+        _webView?.pauseAllMediaPlayback(completionHandler: nil)
         window?.isHidden = true
         window?.rootViewController = nil
         window = nil
@@ -382,6 +397,7 @@ final class WebSession {
             if let followJS = parser.preNavigateJS, preNavigateHops < 5,
                let href = try? await WebScript.boundedString(followJS, in: webView),
                let next = WebURLSafety.resolveURL(href, relativeTo: resolvedBaseURL), next != resolvedBaseURL {
+                guard id == generation, !Task.isCancelled else { return }
                 preNavigateHops += 1
                 await runCatalogPage(url: next, parser: parser, generation: id, append: append)
                 return
@@ -408,17 +424,14 @@ final class WebSession {
                 nextPageURL = resolved != base ? resolved : nil
                 hasNextPage = false
             } else if case .ajax = parser.paginationMode {
-                nextPageURL = nil; hasNextPage = !items.isEmpty
+                let more = try await moreAvailable(fallback: !items.isEmpty)
+                guard id == generation, !Task.isCancelled else { return }
+                nextPageURL = nil; hasNextPage = more
             } else {
                 nextPageURL = nil; hasNextPage = false
             }
-            if append {
-                allItems.append(contentsOf: items)
-                currentPage += 1
-            } else {
-                allItems = items
-                currentPage = 1
-            }
+            addItems(items, replacing: !append)
+            currentPage = append ? currentPage + 1 : 1
             catalogState = .done(allItems)
             isLoadingMore = false
         } catch {
@@ -428,15 +441,38 @@ final class WebSession {
         }
     }
 
+    private func moreAvailable(fallback: Bool) async throws -> Bool {
+        guard let expression = parser?.hasMoreExpression else { return fallback }
+        let result = try await WebScript.boundedString(SiteScript.jsonExpression(expression), in: webView)
+        guard let result, let more = Bool(result) else { throw SiteDefinitionError.invalid("分页结束条件必须返回布尔值") }
+        return more
+    }
+
+    private func addItems(_ items: [ParsedItem], replacing: Bool) {
+        if replacing { allItems.removeAll(keepingCapacity: true) }
+        var seen = Set(allItems.map(\.pageURL))
+        allItems.append(contentsOf: items.filter { seen.insert($0.pageURL).inserted })
+    }
+
     private func fetchAjaxPage(_ page: Int, js: String, thumbJS: String?, generation id: UUID, replaceAll: Bool) async {
         do {
             let raw = try await WebScript.boundedFunction(js, arguments: ["page": page], in: webView)
-            guard id == generation, !Task.isCancelled,
-                  let data = raw.data(using: .utf8), let base = resolvedBaseURL else { isLoadingMore = false; return }
+            guard id == generation, !Task.isCancelled else { return }
+            guard let data = raw.data(using: .utf8), let base = resolvedBaseURL else {
+                throw SiteDefinitionError.invalid("分页响应无效")
+            }
             let items = try decodeCatalog(data, base: base)
-            guard !items.isEmpty else { paginationFailed = true; isLoadingMore = false; return }
-            hasNextPage = true; paginationFailed = false; currentPage = page
-            if replaceAll { allItems = items } else { allItems.append(contentsOf: items) }
+            let more = try await moreAvailable(fallback: true)
+            guard id == generation, !Task.isCancelled else { return }
+            hasNextPage = more
+            guard !items.isEmpty else {
+                paginationFailed = more
+                isLoadingMore = false
+                if !more { catalogState = .done(allItems) }
+                return
+            }
+            paginationFailed = false; currentPage = page
+            addItems(items, replacing: replaceAll)
             catalogState = .done(allItems)
             isLoadingMore = false
             if let thumbJS, let mapRaw = try? await WebScript.boundedFunction(thumbJS, arguments: ["page": 0], in: webView),
@@ -446,7 +482,7 @@ final class WebSession {
                 for i in allItems.indices where allItems[i].thumbnail == nil {
                     if let uri = map[allItems[i].pageURL.absoluteString], let u = WebURLSafety.resolveURL(uri, relativeTo: base, allowData: true) {
                         allItems[i] = ParsedItem(title: allItems[i].title, pageURL: allItems[i].pageURL, thumbnail: u,
-                                                 duration: allItems[i].duration, extra: allItems[i].extra, titleImage: allItems[i].titleImage)
+                                                 duration: allItems[i].duration, extra: allItems[i].extra, titleImage: allItems[i].titleImage, articleSnapshot: allItems[i].articleSnapshot)
                         changed = true
                     }
                 }
@@ -463,6 +499,7 @@ final class WebSession {
         struct RawItem: Decodable {
             let title: String?; let url: String; let thumbnail: String?
             let duration: String?; let extra: String?; let titleImage: String?
+            let article: ArticleDocument.RawArticle?
         }
         return Array(try JSONDecoder().decode([RawItem].self, from: data).compactMap { raw -> ParsedItem? in
             let titleImage = WebURLSafety.resolveURL(raw.titleImage, relativeTo: base, allowData: true)
@@ -472,32 +509,45 @@ final class WebSession {
             return ParsedItem(
                 title: title, pageURL: pageURL,
                 thumbnail: WebURLSafety.resolveURL(raw.thumbnail, relativeTo: base, allowData: true),
-                duration: raw.duration ?? "", extra: raw.extra ?? "", titleImage: titleImage
+                duration: raw.duration ?? "", extra: raw.extra ?? "", titleImage: titleImage,
+                articleSnapshot: raw.article.flatMap { try? JSONEncoder().encode($0) }
             )
         }.prefix(100))
     }
 
     // MARK: Detail Extractors (Video / Comic / Chapter / Article)
 
-    func extractVideo(url: URL, definitionID: String?, forceRefresh: Bool = false) async -> VideoResult? {
+    func extractVideo(url: URL, definitionID: String?, forceRefresh: Bool = false, observeCurrentPage: Bool = false) async -> VideoResult? {
         let rule = SiteParserRegistry.rule(for: url, role: "video", definitionID: definitionID)
         let js = rule?.extract?.javascript ?? Self.genericVideoJS
         let key = SHA256.hash(data: Data((url.absoluteString + "\0" + js).utf8)).map { String(format: "%02x", $0) }.joined()
-        if !forceRefresh, let cached = Self.videoCache[key], Date().timeIntervalSince(cached.date) <= 600 { return cached.result }
+        if !observeCurrentPage, !forceRefresh, let cached = Self.videoCache[key], Date().timeIntervalSince(cached.date) <= 600 { return cached.result }
 
-        currentURL = url; currentHeaders = rule?.load?.headers ?? [:]
+        let id = generation
         do {
-            try await loadPage(url: url, mode: "webView", headers: currentHeaders, transform: nil, timeout: 10)
-            if let wait = rule?.load?.waitSeconds, wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            if observeCurrentPage {
+                guard currentURL == url, _webView != nil else { return nil }
+            } else {
+                currentURL = url; currentHeaders = rule?.load?.headers ?? [:]
+                try await loadPage(url: url, mode: "webView", headers: currentHeaders, transform: nil, timeout: 10)
+                if let wait = rule?.load?.waitSeconds, wait > 0 { try await Task.sleep(for: .seconds(wait)) }
+            }
             struct RawVideo: Decodable { let url: String; let headers: [String: String]?; let nextPageURL: String?; let episodeNumber: Int?; let title: String? }
-            for attempt in 0..<15 {
-                try Task.checkCancellation()
-                if attempt > 0 { try? await Task.sleep(for: .milliseconds(300)) }
-                if let raw = try? await WebScript.boundedString(js, in: webView), raw != "null",
+            for attempt in 0..<(observeCurrentPage ? 120 : 15) {
+                if attempt > 0 { try await Task.sleep(for: .milliseconds(observeCurrentPage ? 750 : 300)) }
+                guard id == generation, !Task.isCancelled, currentURL == url else { return nil }
+                let view = webView
+                guard let active = view.url, WebURLSafety.isWebURL(active), !view.isLoading else { continue }
+                // Never run a site-specific script on a third-party sign-in page.
+                if observeCurrentPage, active.host != url.host, rule?.match?.matches(active) != true { continue }
+                if let raw = try? await WebScript.boundedString(js, in: view), raw != "null",
+                   id == generation, !Task.isCancelled, view.url == active,
                    let data = raw.data(using: .utf8), let obj = try? JSONDecoder().decode(RawVideo.self, from: data),
-                   let streamURL = WebURLSafety.resolveURL(obj.url, relativeTo: url) {
+                   let streamURL = WebURLSafety.resolveURL(obj.url, relativeTo: active) {
+                    await view.pauseAllMediaPlayback()
+                    guard id == generation, !Task.isCancelled, currentURL == url else { return nil }
                     let res = VideoResult(streamURL: streamURL, headers: obj.headers ?? [:],
-                                          nextPageURL: WebURLSafety.resolveURL(obj.nextPageURL, relativeTo: url),
+                                          nextPageURL: WebURLSafety.resolveURL(obj.nextPageURL, relativeTo: active),
                                           episodeNumber: obj.episodeNumber, title: obj.title)
                     Self.videoCache = Self.videoCache.filter { Date().timeIntervalSince($0.value.date) <= 600 }
                     if Self.videoCache.count >= 64, let old = Self.videoCache.min(by: { $0.value.date < $1.value.date })?.key {
@@ -548,7 +598,7 @@ final class WebSession {
                   let reqURL = WebURLSafety.resolveURL(cfg.urlTemplate.replacingOccurrences(of: "{capture}", with: capture), relativeTo: url) else {
                 throw SiteDefinitionError.invalid("无法从地址生成章节请求")
             }
-            let (bytes, response) = try await URLSession.shared.data(for: WebURLSafety.makeRequest(url: reqURL, headers: headers, timeout: 15))
+            let (bytes, response) = try await WebURLSafety.fetchTextData(WebURLSafety.makeRequest(url: reqURL, headers: headers, timeout: 15))
             guard let code = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
                   let text = String(data: bytes, encoding: .utf8) else { throw SiteDefinitionError.invalid("章节请求失败") }
             let urls = SitePortalResolver.captures(cfg.responsePattern, in: text)
@@ -609,12 +659,12 @@ final class WebSession {
         let wv = webView
         if mode != "webView" {
             let req = WebURLSafety.makeRequest(url: url, headers: headers, timeout: 10)
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
+            if let (data, resp) = try? await WebURLSafety.fetchTextData(req),
                let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                var html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
                 try Task.checkCancellation()
                 if let transform {
-                    html = (try? await wv.callAsyncJavaScript(transform, arguments: ["html": html], in: nil, contentWorld: .page) as? String) ?? html
+                    html = try await WebScript.boundedFunction(transform, arguments: ["html": html], in: wv)
                 }
                 let stripped = await Task.detached(priority: .userInitiated) { WebURLSafety.stripResourceTags(html) }.value
                 try Task.checkCancellation()

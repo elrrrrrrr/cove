@@ -9,7 +9,6 @@ import CryptoKit
 struct DocumentReaderView: View {
     enum Source {
         case article(item: ParsedItem, definitionID: String?, siteName: String, history: ReadingHistory?)
-        case txt(url: URL, history: ReadingHistory?)
         case pdf(url: URL, history: ReadingHistory?)
         case epub(url: URL, history: ReadingHistory?)
     }
@@ -22,15 +21,15 @@ struct DocumentReaderView: View {
     @AppStorage(AppTheme.storageKey) private var theme: AppTheme = .cinemaDark
 
     @State private var session = WebSession()
+    @Query private var favorites: [FavoriteVideo]
     @State private var articleDoc: ArticleDocument?
-    @State private var txtText = ""
-    @State private var txtChapters: [(title: String, fraction: Double)] = []
     @State private var epubChapters: [EPUBChapter] = []
     @State private var epubIndex = 0
     @State private var pdfPage = 1
     @State private var pdfTotal = 0
     @State private var pdfJump: Int?
     @State private var scrollPos = ScrollPosition(edge: .top)
+    @State private var restoreFraction: Double?
     @State private var scrollFraction: Double = 0
     @State private var isLoading = true
     @State private var error: String?
@@ -64,6 +63,13 @@ struct DocumentReaderView: View {
                         Text(navTitle).font(.subheadline.weight(.medium)).lineLimit(1)
                             .padding(.horizontal, 12).padding(.vertical, 6).glassEffect(.regular, in: Capsule())
                         Spacer()
+                        if case .article(let item, let definitionID, let siteName, _) = source, let articleDoc {
+                            Button("保存正文到收藏", systemImage: "bookmark") {
+                                saveArticle(articleDoc, item: item, definitionID: definitionID, siteName: siteName)
+                            }
+                            .labelStyle(.iconOnly)
+                            .frame(width: 44, height: 44).glassEffect(.regular, in: Circle())
+                        }
                         if hasTOC {
                             Button { showTOC = true } label: {
                                 Image(systemName: "list.bullet").frame(width: 36, height: 36).glassEffect(.regular, in: Circle())
@@ -88,13 +94,12 @@ struct DocumentReaderView: View {
     private var navTitle: String {
         switch source {
         case .article(let item, _, _, _): articleDoc?.title ?? item.title
-        case .txt(let url, _), .pdf(let url, _), .epub(let url, _): url.deletingPathExtension().lastPathComponent
+        case .pdf(let url, _), .epub(let url, _): url.deletingPathExtension().lastPathComponent
         }
     }
 
     private var hasTOC: Bool {
         switch source {
-        case .txt: !txtChapters.isEmpty
         case .epub: !epubChapters.isEmpty
         default: false
         }
@@ -118,6 +123,12 @@ struct DocumentReaderView: View {
                     .padding(.horizontal, 20).padding(.vertical, 68).textSelection(.enabled)
                 }
                 .scrollPosition($scrollPos)
+                .onScrollGeometryChange(for: CGFloat.self) { max(0, $0.contentSize.height - $0.containerSize.height) } action: { _, height in
+                    if let fraction = restoreFraction, height > 0 {
+                        restoreFraction = nil
+                        scrollPos.scrollTo(y: height * fraction)
+                    }
+                }
                 .onScrollGeometryChange(for: Double.self) { g in
                     let maxY = max(1, g.contentSize.height - g.containerSize.height)
                     return min(max(Double(g.contentOffset.y / maxY), 0), 1)
@@ -125,21 +136,6 @@ struct DocumentReaderView: View {
                 .foregroundStyle(theme.textColor)
                 .onTapGesture { withAnimation { showBars.toggle() } }
             }
-
-        case .txt:
-            ScrollView {
-                Text(txtText)
-                    .font(.system(size: fontSize)).lineSpacing(7)
-                    .foregroundStyle(theme.textColor)
-                    .frame(maxWidth: 740, alignment: .leading).frame(maxWidth: .infinity)
-                    .padding(.horizontal, 20).padding(.vertical, 68)
-            }
-            .scrollPosition($scrollPos)
-            .onScrollGeometryChange(for: Double.self) { g in
-                let maxY = max(1, g.contentSize.height - g.containerSize.height)
-                return min(max(Double(g.contentOffset.y / maxY), 0), 1)
-            } action: { _, f in scrollFraction = f }
-            .onTapGesture { withAnimation { showBars.toggle() } }
 
         case .epub:
             if epubChapters.indices.contains(epubIndex) {
@@ -181,7 +177,7 @@ struct DocumentReaderView: View {
     private var floatingBottomBar: some View {
         HStack(spacing: 14) {
             switch source {
-            case .article, .txt:
+            case .article:
                 Button { fontSize = max(12, fontSize - 1) } label: { Image(systemName: "textformat.size.smaller") }
                 Text("\(Int(fontSize))").font(.caption.monospacedDigit())
                 Button { fontSize = min(28, fontSize + 1) } label: { Image(systemName: "textformat.size.larger") }
@@ -223,11 +219,7 @@ struct DocumentReaderView: View {
     private var tocSheet: some View {
         NavigationStack {
             List {
-                if case .txt = source {
-                    ForEach(Array(txtChapters.enumerated()), id: \.offset) { _, ch in
-                        Button(ch.title) { showTOC = false }
-                    }
-                } else if case .epub = source {
+                if case .epub = source {
                     ForEach(Array(epubChapters.enumerated()), id: \.offset) { idx, ch in
                         Button(ch.title) { epubIndex = idx; showTOC = false }
                             .foregroundStyle(idx == epubIndex ? Color.accentColor : theme.textColor)
@@ -239,24 +231,35 @@ struct DocumentReaderView: View {
         }
     }
 
+    private func saveArticle(_ doc: ArticleDocument, item: ParsedItem, definitionID: String?, siteName: String) {
+        let address = item.pageURL.absoluteString
+        let favorite = favorites.first { $0.pageURLString == address } ??
+            FavoriteVideo(title: doc.title, pageURLString: address, thumbnailURLString: item.thumbnail?.absoluteString,
+                          siteName: siteName, isArticle: true, definitionID: definitionID)
+        guard favorite.isArticle else { ToastCenter.shared.show("此地址已收藏为其他类型"); return }
+        if favorite.modelContext == nil { context.insert(favorite) }
+        favorite.articleSnapshot = doc.snapshot
+        do {
+            try context.save()
+            ToastCenter.shared.show("已保存正文到收藏")
+        } catch {
+            context.rollback()
+            ToastCenter.shared.show("保存失败")
+        }
+    }
+
     private func load() async {
         isLoading = true; error = nil
         do {
             switch source {
-            case .article(let item, let defID, _, _):
-                articleDoc = try await session.extractArticle(url: item.pageURL, fallbackTitle: item.title, definitionID: defID)
-            case .txt(let url, _):
-                let text: String = try await Task.detached(priority: .userInitiated) {
-                    let maxBytes = 50 * 1024 * 1024
-                    let data = try Data(contentsOf: url)
-                    guard data.count <= maxBytes else { throw ReaderSafetyError.message("文本文件超过 50 MB 上限") }
-                    let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
-                    guard let s = String(data: data, encoding: .utf8) ?? String(data: data, encoding: gb) else {
-                        throw ReaderSafetyError.message("无法识别小说文件编码")
-                    }
-                    return s
-                }.value
-                txtText = text
+            case .article(let item, let defID, _, let history):
+                restoreFraction = (history ?? ReadingHistory.find(in: context, url: item.pageURL.absoluteString, fileType: .article))?.clampedFraction
+                if let data = item.articleSnapshot,
+                   let snapshot = try? ArticleDocument.decode(data, base: item.pageURL, fallbackTitle: item.title) {
+                    articleDoc = snapshot
+                } else {
+                    articleDoc = try await session.extractArticle(url: item.pageURL, fallbackTitle: item.title, definitionID: defID)
+                }
             case .epub(let url, let history):
                 let parsed = try await Task.detached(priority: .userInitiated) { try EPUBParser.parse(fileURL: url) }.value
                 epubChapters = parsed
@@ -275,9 +278,6 @@ struct DocumentReaderView: View {
             ReadingHistory.recordProgress(in: context, historyItem: h, title: articleDoc?.title ?? item.title,
                                           url: item.pageURL.absoluteString, fileType: .article,
                                           progress: scrollFraction, thumbnailURLString: item.thumbnail?.absoluteString, definitionID: defID)
-        case .txt(let url, let h) where !txtText.isEmpty:
-            ReadingHistory.recordProgress(in: context, historyItem: h, title: url.deletingPathExtension().lastPathComponent,
-                                          filePath: url.path, fileType: .txt, progress: scrollFraction)
         case .epub(let url, let h) where !epubChapters.isEmpty:
             ReadingHistory.recordProgress(in: context, historyItem: h, title: url.deletingPathExtension().lastPathComponent,
                                           filePath: url.path, fileType: .epub, progress: Double(epubIndex + 1) / Double(epubChapters.count))

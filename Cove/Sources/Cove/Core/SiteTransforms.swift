@@ -87,7 +87,7 @@ enum SitePortalResolver {
     static func fetch(config: SitePortal, target: URL) async -> URL? {
         guard let portal = URL(string: config.url), WebURLSafety.isWebURL(portal) else { return nil }
         let request = WebURLSafety.makeRequest(url: portal, headers: config.headers ?? [:], timeout: 10)
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await WebURLSafety.fetchTextData(request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let html = String(data: data, encoding: .utf8) else { return nil }
         return resolve(in: html, portal: portal, target: target, config: config)
@@ -124,6 +124,7 @@ struct SiteParser: Sendable {
     let waitSeconds: Double
     let extractItemsJS: String
     let paginationMode: PaginationMode
+    var hasMoreExpression: String?
     let categories: [SiteParserCategory]
     let needsJS: Bool
     let portal: SitePortal?
@@ -198,7 +199,7 @@ final class SiteParserRegistry: @unchecked Sendable {
             preNavigateJS: rule.load?.preNavigateExpression ?? rule.load?.preNavigateScript.map { "(async function(){\n\($0)\n})()" },
             waitSeconds: rule.load?.waitSeconds ?? 0,
             extractItemsJS: rule.extract?.javascript ?? "'[]'",
-            paginationMode: pagination,
+            paginationMode: pagination, hasMoreExpression: rule.pagination?.hasMoreExpression,
             categories: (rule.categories ?? []).map { .init(name: $0.name, urlString: $0.path) },
             needsJS: rule.load?.mode == "webView",
             portal: definition.portal,
@@ -272,16 +273,19 @@ final class SiteDefinitionStore {
     var pendingImport: SiteDefinition?
     private let storageURL: URL
     private var initialized = false
+    private(set) var loadFailure: String?
 
     init(storageURL: URL? = nil) {
         self.storageURL = storageURL ?? LocalAppStorage.config.appendingPathComponent("sites.json")
-        if let data = try? Data(contentsOf: self.storageURL) {
+        if FileManager.default.fileExists(atPath: self.storageURL.path) {
             do {
+                let data = try Data(contentsOf: self.storageURL)
                 let decoded = try JSONDecoder().decode([SiteDefinition].self, from: data)
                 for item in decoded { try item.validate() }
                 definitions = decoded.sorted { $0.id < $1.id }
             } catch {
-                issues.append("读取站点配置失败：\(error.localizedDescription)")
+                loadFailure = "读取站点配置失败：\(error.localizedDescription)"
+                issues.append(loadFailure ?? "站点配置不可用")
             }
         }
         SiteParserRegistry.replaceDefinitions(definitions)
@@ -295,6 +299,7 @@ final class SiteDefinitionStore {
     }
 
     func replace(_ values: [SiteDefinition]) throws {
+        if let loadFailure { throw SiteDefinitionError.invalid(loadFailure) }
         for value in values { try value.validate() }
         guard Set(values.map(\.id)).count == values.count else { throw SiteDefinitionError.invalid("站点 id 重复") }
         try FileManager.default.createDirectory(at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -318,7 +323,7 @@ final class SiteDefinitionStore {
     }
 
     func initialize(context: ModelContext, freshInstall: Bool, defaults: UserDefaults = .standard, bundle: Bundle = .main) {
-        guard !initialized else { return }
+        guard loadFailure == nil, !initialized else { return }
         initialized = true
         guard !defaults.bool(forKey: Self.bootstrapKey) else { return }
         let bundled = Self.bundledDefinitions(bundle: bundle)
@@ -341,9 +346,9 @@ final class SiteDefinitionStore {
                     if urls.contains(where: { def.match.matches($0) }) { merged.append(def) }
                 }
                 try replace(merged)
-                for fav in favorites { fav.definitionID = fav.pageURL.flatMap { SiteParserRegistry.definition(for: $0)?.id } }
-                for hist in histories { hist.definitionID = hist.url.flatMap(URL.init(string:)).flatMap { SiteParserRegistry.definition(for: $0)?.id } }
-                for bm in bookmarks { bm.definitionID = bm.url.flatMap { SiteParserRegistry.definition(for: $0)?.id } }
+                for fav in favorites where fav.definitionID == nil { fav.definitionID = fav.pageURL.flatMap { SiteParserRegistry.definition(for: $0)?.id } }
+                for hist in histories where hist.definitionID == nil { hist.definitionID = hist.url.flatMap(URL.init(string:)).flatMap { SiteParserRegistry.definition(for: $0)?.id } }
+                for bm in bookmarks where bm.definitionID == nil { bm.definitionID = bm.url.flatMap { SiteParserRegistry.definition(for: $0)?.id } }
             }
             try context.save()
             defaults.set(true, forKey: Self.bootstrapKey)
@@ -357,7 +362,8 @@ final class SiteDefinitionStore {
 
     func addEntries(_ definition: SiteDefinition, context: ModelContext) {
         let bookmarks = (try? context.fetch(FetchDescriptor<BookmarkSite>())) ?? []
-        var order = (bookmarks.map(\.sortOrder).max() ?? -1) + 1
+        var order = (bookmarks.map(\.sortOrder).max() ?? -1)
+        if order < Int.max { order += 1 }
         for entry in definition.entries {
             guard let url = entry.url(in: definition) else { continue }
             if let existing = bookmarks.first(where: { $0.definitionID == definition.id && $0.entryID == entry.id }) {
@@ -369,7 +375,8 @@ final class SiteDefinitionStore {
             let bookmark = BookmarkSite(name: entry.name, urlString: url.absoluteString,
                                         category: SiteCategory(configurationValue: entry.category) ?? .other, sortOrder: order)
             bookmark.definitionID = definition.id; bookmark.entryID = entry.id
-            context.insert(bookmark); order += 1
+            context.insert(bookmark)
+            if order < Int.max { order += 1 }
         }
     }
 
@@ -384,43 +391,5 @@ final class SiteDefinitionStore {
         } catch {
             context.rollback(); try? replace(previous); throw error
         }
-    }
-}
-
-struct FavoriteDataFile: Codable, Sendable {
-    var schemaVersion: Int = 1
-    var favorites: [Item]
-
-    struct Item: Codable, Sendable {
-        var title: String; var pageURLString: String; var thumbnailURLString: String?
-        var duration: String; var siteName: String; var definitionID: String?
-        var isComic: Bool; var isArticle: Bool; var addedAt: Date?
-    }
-
-    static func decode(_ data: Data) throws -> Self {
-        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-        let file = try decoder.decode(Self.self, from: data)
-        guard file.schemaVersion == 1 else { throw SiteDefinitionError.invalid("不支持的收藏文件版本：\(file.schemaVersion)") }
-        for item in file.favorites {
-            guard let url = URL(string: item.pageURLString), WebURLSafety.isWebURL(url) else {
-                throw SiteDefinitionError.invalid("收藏地址无效：\(item.pageURLString)")
-            }
-        }
-        return file
-    }
-
-    @MainActor func apply(to context: ModelContext) throws {
-        let existing = try context.fetch(FetchDescriptor<FavoriteVideo>())
-        let urls = Set(existing.map(\.pageURLString))
-        for item in favorites where !urls.contains(item.pageURLString) {
-            let value = FavoriteVideo(
-                title: item.title, pageURLString: item.pageURLString, thumbnailURLString: item.thumbnailURLString,
-                duration: item.duration, siteName: item.siteName, isComic: item.isComic, isArticle: item.isArticle,
-                definitionID: item.definitionID
-            )
-            if let addedAt = item.addedAt { value.addedAt = addedAt }
-            context.insert(value)
-        }
-        try context.save()
     }
 }

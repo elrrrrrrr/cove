@@ -25,13 +25,13 @@ final class FolderSyncTests: XCTestCase {
         ctx.insert(BookmarkSite(name: "站点", urlString: "https://media.example/"))
         try ctx.save()
 
-        let data = try CoveSyncPayload.encode(try CoveSyncPayload.snapshot(from: ctx))
+        let data = try ConfigBackup.captureAll(context: ctx).json()
         let jsonString = try XCTUnwrap(String(data: data, encoding: .utf8))
         XCTAssertFalse(jsonString.contains("super-secret-password"))
         XCTAssertTrue(jsonString.contains(nas.id.uuidString))
 
         let targetCtx = try context()
-        try CoveSyncPayload.merge(try CoveSyncPayload.decode(data), into: targetCtx)
+        try ConfigBackup.decode(data).mergeImport(into: targetCtx)
         let importedNAS = try targetCtx.fetch(FetchDescriptor<NASConfig>())
         XCTAssertEqual(importedNAS.first?.id, nas.id)
         XCTAssertEqual(try targetCtx.fetchCount(FetchDescriptor<BookmarkSite>()), 1)
@@ -46,13 +46,13 @@ final class FolderSyncTests: XCTestCase {
         local.lastReadAt = oldDate
         ctx.insert(local); try ctx.save()
 
-        var payload = CoveSyncPayload()
-        payload.histories.append(.init(
+        var payload = try ConfigBackup.captureAll(context: context())
+        payload.histories?.append(.init(
             id: UUID(), title: "Remote Newer", url: "https://media.example/v/1", filePath: nil,
             fileType: .video, progress: 88, lastReadAt: newDate, thumbnailURLString: nil,
             definitionID: nil, nasConfigID: nil
         ))
-        try CoveSyncPayload.merge(payload, into: ctx)
+        try payload.mergeImport(into: ctx)
 
         let histories = try ctx.fetch(FetchDescriptor<ReadingHistory>())
         XCTAssertEqual(histories.count, 1)
